@@ -17,10 +17,13 @@ Other options:
     --video file.mp4     run on a recorded video instead of the Pi camera (works on a laptop)
     --csv out.csv        log  t, x1, y1, r1, x2, y2, r2  per frame (blank if a ball is missing)
     --headless           no window, just print / log
+    --roi x,y,w,h        only search inside this rectangle (press r in the window to pick one)
+    --min-radius / --max-radius / --min-circularity   reject blobs of the wrong size/shape
 
 In the preview window:
     left click   -> re-tune ball 1's colour to the clicked pixel
     right click  -> re-tune ball 2's colour (switches to two-colour mode)
+    r            -> drag a box around the area the balls move in (ENTER to confirm, c to cancel)
     m            -> toggle mask view
     s            -> save snapshot
     q            -> quit
@@ -47,8 +50,6 @@ PRESETS = {
     "black":  [((0, 0, 0), (179, 255, 60))],
 }
 
-MIN_RADIUS_PX = 10        # ignore tiny blobs
-MIN_CIRCULARITY = 0.6     # contour area / enclosing-circle area (1.0 = perfect circle)
 
 
 def build_mask(hsv, ranges):
@@ -81,16 +82,18 @@ def ranges_from_pixel(hsv, x, y, h_tol=10, s_tol=60, v_tol=60):
 COLOURS_BGR = [(0, 255, 0), (255, 0, 255)]  # drawing colour for ball 1, ball 2
 
 
-def find_balls(mask, n):
+def find_balls(mask, n, min_r, max_r, min_circ):
     """Return up to n round blobs as (x, y, r, circularity), largest first."""
     contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
     found = []
     for c in sorted(contours, key=cv2.contourArea, reverse=True):
         (x, y), r = cv2.minEnclosingCircle(c)
-        if r < MIN_RADIUS_PX:
+        if r > max_r:
+            continue  # too big (background, person, ...)
+        if r < min_r:
             break  # sorted by area, the rest are smaller
         circularity = cv2.contourArea(c) / (np.pi * r * r)
-        if circularity >= MIN_CIRCULARITY:
+        if circularity >= min_circ:
             found.append((float(x), float(y), float(r), circularity))
             if len(found) == n:
                 break
@@ -184,11 +187,18 @@ def main():
     ap.add_argument("--width", type=int, default=1280)
     ap.add_argument("--height", type=int, default=720)
     ap.add_argument("--headless", action="store_true", help="no preview window")
+    ap.add_argument("--roi", help="search region x,y,w,h in pixels (press r in the window to pick)")
+    ap.add_argument("--min-radius", type=float, default=10, help="ignore blobs smaller than this (px)")
+    ap.add_argument("--max-radius", type=float, default=200, help="ignore blobs bigger than this (px)")
+    ap.add_argument("--min-circularity", type=float, default=0.75,
+                    help="0-1, how round a blob must be (1 = perfect circle)")
     args = ap.parse_args()
 
     # ranges[1] is None in same-colour mode
     state = {"ranges": [PRESETS[args.colour1], PRESETS[args.colour2] if args.colour2 else None],
-             "hsv": None}
+             "hsv": None,
+             "roi": tuple(int(v) for v in args.roi.split(",")) if args.roi else None}
+    blob = dict(min_r=args.min_radius, max_r=args.max_radius, min_circ=args.min_circularity)
 
     src = Source(args)
     log = None
@@ -225,16 +235,26 @@ def main():
             hsv = cv2.cvtColor(blurred, cv2.COLOR_BGR2HSV)
             state["hsv"] = hsv
 
+            roi_mask = None
+            if state["roi"]:
+                x, y, w, h = state["roi"]
+                roi_mask = np.zeros(hsv.shape[:2], np.uint8)
+                roi_mask[y:y + h, x:x + w] = 255
+
             r1, r2 = state["ranges"]
             mask1 = build_mask(hsv, r1)
+            if roi_mask is not None:
+                mask1 &= roi_mask
             if r2 is None:  # same colour: two blobs from one mask
                 mask = mask1
-                balls = assign_identities(find_balls(mask1, 2), prev)
+                balls = assign_identities(find_balls(mask1, 2, **blob), prev)
             else:           # different colours: one blob per mask
                 mask2 = build_mask(hsv, r2)
+                if roi_mask is not None:
+                    mask2 &= roi_mask
                 mask = mask1 | mask2
-                balls = [(find_balls(mask1, 1) or [None])[0],
-                         (find_balls(mask2, 1) or [None])[0]]
+                balls = [(find_balls(mask1, 1, **blob) or [None])[0],
+                         (find_balls(mask2, 1, **blob) or [None])[0]]
             # remember last known position (keeps identity through a missed frame)
             prev = [b if b is not None else p for b, p in zip(balls, prev)]
 
@@ -269,12 +289,21 @@ def main():
             if balls[0] is not None and balls[1] is not None:
                 cv2.line(view, (int(balls[0][0]), int(balls[0][1])),
                          (int(balls[1][0]), int(balls[1][1])), (255, 255, 0), 1)
+            if state["roi"]:
+                x, y, w, h = state["roi"]
+                cv2.rectangle(view, (x, y), (x + w, y + h), (255, 255, 255), 1)
             cv2.putText(view, msg, (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 255), 2)
             cv2.imshow(win, view)
 
             key = cv2.waitKey(1) & 0xFF
             if key == ord("q"):
                 break
+            if key == ord("r"):
+                x, y, w, h = cv2.selectROI(win, frame, showCrosshair=False)
+                if w and h:
+                    state["roi"] = (x, y, w, h)
+                    print(f"ROI set - reuse it next time with:  --roi {x},{y},{w},{h}")
+                prev = [None, None]
             if key == ord("m"):
                 show_mask = not show_mask
             if key == ord("s"):
