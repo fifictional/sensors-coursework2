@@ -28,17 +28,23 @@ Pendulum angle:
   Press z while the pendulum hangs still to zero out camera/tag tilt; the line offset is
   printed so you can pass it next time with --zero-angle.
 
+Wind speed: the angle is averaged over --avg-s seconds (the pendulum oscillates around its
+steady angle) and converted with wind_model.py. Use --k K once you have calibrated.
+
 In the preview window:  z -> zero (pendulum at rest),  s -> snapshot,  q -> quit
 
 Install on the Pi:  sudo apt install -y python3-picamera2 python3-opencv
 """
 import argparse
+import collections
 import csv
 import math
 import time
 
 import cv2
 import numpy as np
+
+import wind_model
 
 FAMILIES = {
     "36h11": cv2.aruco.DICT_APRILTAG_36h11,
@@ -77,6 +83,21 @@ def tag_distance_mm(c, size_mm, K, dist):
     return float(np.linalg.norm(tvec)) if ok else None
 
 
+def frame_epoch(sensor_timestamp_ns):
+    """Wall-clock epoch (s) for a frame exposed at sensor_timestamp_ns (monotonic clock).
+
+    time.time() and time.monotonic_ns() are read together, so their difference is the
+    monotonic -> wall-clock offset. If the sensor timestamp isn't on that same clock
+    (or is missing) the offset looks wrong, so fall back to time.time().
+    """
+    if sensor_timestamp_ns is None:
+        return time.time()
+    offset = (time.monotonic_ns() - sensor_timestamp_ns) / 1e9
+    if not (0.0 <= offset <= 60.0):  # a frame's exposure is always in the recent past
+        return time.time()
+    return time.time() - offset
+
+
 def pendulum_angle(top, bottom):
     """Angle of the top->bottom line from vertical, deg. 0 = straight down, + = bob to the right."""
     dx, dy = bottom - top
@@ -112,10 +133,10 @@ class Source:
         if self.cap is not None:
             ok, frame = self.cap.read()
             if not ok:
-                return None, None
+                return None, None, None
             t = self.i / self.fps
             self.i += 1
-            return t, frame
+            return t, frame, None  # video: no absolute clock
         req = self.cam.capture_request()
         frame = req.make_array("main")
         ts_ns = req.get_metadata().get("SensorTimestamp")  # time the frame was exposed
@@ -123,7 +144,7 @@ class Source:
         t = ts_ns / 1e9 if ts_ns else time.monotonic()
         if self.t0 is None:
             self.t0 = t
-        return t - self.t0, frame
+        return t - self.t0, frame, frame_epoch(ts_ns)
 
     def close(self):
         if self.cam is not None:
@@ -146,6 +167,11 @@ def main():
     ap.add_argument("--width", type=int, default=1280)
     ap.add_argument("--height", type=int, default=720)
     ap.add_argument("--headless", action="store_true", help="no preview window")
+    ap.add_argument("--avg-s", type=float, default=3.0,
+                    help="seconds of angle to average for the wind speed")
+    ap.add_argument("--k", type=float, help="calibrated K for v = K*sqrt(tan(angle))")
+    ap.add_argument("--serial", help="also stream the wind speed (m/s, one value per line) to this serial port")
+    ap.add_argument("--serial-baud", type=int, default=115200)
     ap.add_argument("--zero-angle", type=float, default=0.0,
                     help="raw line angle (deg) when hanging still, as printed by pressing z")
     args = ap.parse_args()
@@ -160,20 +186,31 @@ def main():
     detect = make_detector(args.family)
     src = Source(args)
 
+    ser = None
+    if args.serial:
+        import serial
+        ser = serial.Serial(args.serial, args.serial_baud, timeout=1)
+        print(f"streaming wind speed (m/s) to {args.serial} @ {args.serial_baud} baud "
+              "(one value per line; the Wind Tunnel Logger reads the last comma field)")
+
     log = None
     if args.csv:
         log_f = open(args.csv, "w", newline="")
         log = csv.writer(log_f)
-        log.writerow(["t", "angle_deg", "angle_src", "raw_line_deg",
+        log.writerow(["t", "epoch", "angle_deg", "angle_src", "raw_line_deg", "angle_avg_deg", "wind_mps",
                       "top_id", "top_x", "top_y", "top_rot_deg", "top_dist_mm",
                       "bot_id", "bot_x", "bot_y", "bot_rot_deg", "bot_dist_mm"])
 
     zero = {"line": args.zero_angle, "rot": {}}  # rest-position offsets
     peak = {"min": None, "max": None}            # swing extremes since last zero
+    history = collections.deque()                # (t, angle) for the rolling average
+    if args.k is None:
+        print(f"wind model: v ~ {wind_model.small_angle_k():.2f}*sqrt(tan(angle)) m/s "
+              "(physical model, placeholders in wind_model.py)")
     t_prev_wall = time.time()
     try:
         while True:
-            t, frame = src.read()
+            t, frame, epoch = src.read()
             if frame is None:
                 break
             gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
@@ -206,6 +243,15 @@ def main():
                 else:
                     angle, src_name = None, ""
             if angle is not None:
+                history.append((t, angle))
+            while history and history[0][0] < t - args.avg_s:
+                history.popleft()
+            angle_avg = sum(a for _, a in history) / len(history) if history else None
+            wind = wind_model.wind_speed(angle_avg, args.k) if angle_avg is not None else None
+            if ser is not None and wind is not None:
+                ser.write(f"{wind:.3f}\n".encode())
+
+            if angle is not None:
                 peak["min"] = angle if peak["min"] is None else min(peak["min"], angle)
                 peak["max"] = angle if peak["max"] is None else max(peak["max"], angle)
 
@@ -220,11 +266,16 @@ def main():
                 return s + (f" d={g['dist']:.0f}mm" if g["dist"] else "")
 
             ang_s = f"angle={angle:+.2f}deg({src_name})" if angle is not None else "angle=--"
+            if wind is not None:
+                ang_s += f" avg={angle_avg:+.2f} wind={wind:.2f}m/s"
             msg = f"t={t:.3f}s {ang_s}  {desc('top', top)}  {desc('bot', bot)}  fps={fps:.1f}"
 
             if log:
-                row = [f"{t:.4f}", f"{angle:.3f}" if angle is not None else "", src_name,
-                       f"{raw_line:.3f}" if raw_line is not None else ""]
+                row = [f"{t:.4f}", f"{epoch:.6f}" if epoch is not None else "",
+                       f"{angle:.3f}" if angle is not None else "", src_name,
+                       f"{raw_line:.3f}" if raw_line is not None else "",
+                       f"{angle_avg:.3f}" if angle_avg is not None else "",
+                       f"{wind:.3f}" if wind is not None else ""]
                 for g in (top, bot):
                     if g is None:
                         row += [""] * 5
@@ -266,6 +317,18 @@ def main():
             if peak["min"] is not None:
                 cv2.putText(view, f"swing {peak['min']:+.1f} .. {peak['max']:+.1f} deg  [{src_name}]",
                             (15, 100 + th), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 200, 255), 2)
+            # wind readout (from the averaged angle)
+            if wind is not None:
+                arrow = "->" if angle_avg > 0 else "<-" if angle_avg < 0 else ""
+                wtxt = f"wind {wind:.1f} m/s {arrow}"
+                (ww, wh), _ = cv2.getTextSize(wtxt, cv2.FONT_HERSHEY_SIMPLEX, 1.6, 4)
+                y0 = 120 + th
+                cv2.rectangle(view, (5, y0), (25 + ww, y0 + wh + 25), (0, 0, 0), -1)
+                cv2.putText(view, wtxt, (15, y0 + wh + 10), cv2.FONT_HERSHEY_SIMPLEX, 1.6,
+                            (80, 255, 80), 4)
+                cv2.putText(view, f"avg angle {angle_avg:+.2f} deg over {args.avg_s:g}s"
+                            + ("" if args.k else "  (uncalibrated model)"),
+                            (15, y0 + wh + 55), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (80, 255, 80), 2)
             cv2.putText(view, msg, (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 255, 255), 2)
             missing = [f"{n} id {i}" for n, i in (("top", args.top_id), ("bottom", args.bottom_id))
                        if i is not None and i not in tags]
@@ -284,6 +347,7 @@ def main():
                     print(f"zeroed - reuse next time with:  --zero-angle {raw_line:.3f}")
                 zero["rot"] = {g["id"]: g["rot"] for g in tags.values()}
                 peak = {"min": None, "max": None}
+                history.clear()
             if key == ord("s"):
                 fn = f"snapshot_{int(now)}.jpg"
                 cv2.imwrite(fn, view)
@@ -292,6 +356,8 @@ def main():
         pass
     finally:
         src.close()
+        if ser is not None:
+            ser.close()
         if log:
             log_f.close()
             print("wrote", args.csv)

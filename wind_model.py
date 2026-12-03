@@ -1,0 +1,87 @@
+#!/usr/bin/env python3
+"""
+Wind speed from the steady pendulum angle (torque balance about the pivot).
+
+Pendulum (from the Fusion model), distances measured DOWN from the pivot = top tag centre:
+    hub arm bottom ............ 16.2 mm   (rod visible from here)
+    top of bob ................ 50.0 mm   (16.2 + 33.8 visible rod)
+    bottom tag centre ......... 65.0 mm   (= bob plate centre, 30 x 30 plate spans 50..80)
+    rod: 3 mm dowel, 54.8 mm long: 9 mm in hub (7.2..16.2), 12 mm in bob (50..62)
+
+Wind is horizontal and in the swing plane, so it meets the bob plate EDGE-ON
+(frontal area = plate thickness x height) and the rod side-on.
+
+Steady state at angle th (wind horizontal, both parts rotate with the pendulum):
+  drag torque    = 1/2 rho v^2 cos(th) * [ Cd_p * t * s*(cos th + sin th) * L_bob
+                                          + Cd_r * d * cos(th) * (r2^2 - r1^2)/2 ]
+  gravity torque = g sin(th) * sum(m_i * r_i)
+  => v = sqrt( 2 g tan(th) * sum(m r) / (rho * [ ... ]) )
+
+Values marked PLACEHOLDER are guesses - replace them once measured. In the end, calibrate
+against a reference anemometer and use the fitted K instead (v = K * sqrt(tan th)).
+
+Run this file to print the model's speed-vs-angle table.
+"""
+import math
+
+G = 9.81
+RHO_AIR = 1.20            # kg/m^3 (about 20 C, sea level)
+
+# --- geometry (from Fusion) -------------------------------------------------- [m]
+L_BOB = 0.065             # pivot -> bob/plate centre (bottom tag centre)
+PLATE_SIDE = 0.030        # 30 x 30 plate
+ROD_D = 0.003             # 3 mm dowel
+ROD_VISIBLE = (0.0162, 0.050)   # exposed rod, from/to distance below pivot
+ROD_FULL = (0.0072, 0.062)      # whole rod (for its mass / centre of mass)
+
+# --- PLACEHOLDERS: replace when measured -------------------------------------
+PLATE_THICKNESS = 0.003   # PLACEHOLDER: 3 mm printed plate
+BOB_MASS = 0.0030         # PLACEHOLDER: kg, plate + tag (~30x30x3 mm PLA)
+ROD_MASS = 0.00023        # PLACEHOLDER: kg, 3 mm x 54.8 mm wooden dowel
+HUB_MASS_MOMENT = 0.0     # PLACEHOLDER: kg*m, hub mass x (its CoM distance below pivot);
+                          #   0 if the hub is balanced on the pivot
+CD_PLATE_EDGE = 1.0       # PLACEHOLDER: thin plate edge-on (blunt edge + skin friction)
+CD_ROD = 1.2              # cylinder in cross-flow, Re ~ 1e3
+
+# K from calibration (v = K * sqrt(tan th)). None = use the physical model above.
+K_CALIBRATED = None
+
+
+def mass_moment():
+    """sum(m_i * r_i) about the pivot [kg*m] - gravity's lever."""
+    rod_cm = sum(ROD_FULL) / 2
+    return BOB_MASS * L_BOB + ROD_MASS * rod_cm + HUB_MASS_MOMENT
+
+
+def drag_lever(theta):
+    """Bracket term: sum(Cd * frontal area * lever) at angle theta [m^3], incl. the cos factors."""
+    c, s = math.cos(theta), abs(math.sin(theta))
+    plate = CD_PLATE_EDGE * PLATE_THICKNESS * PLATE_SIDE * (c + s) * L_BOB
+    r1, r2 = ROD_VISIBLE
+    rod = CD_ROD * ROD_D * c * (r2 ** 2 - r1 ** 2) / 2
+    return c * (plate + rod)
+
+
+def wind_speed(theta_deg, k=None):
+    """Wind speed [m/s] for a steady pendulum angle [deg]. Sign of the angle is ignored."""
+    th = math.radians(abs(theta_deg))
+    if th == 0:
+        return 0.0
+    k = K_CALIBRATED if k is None else k
+    if k is not None:
+        return k * math.sqrt(math.tan(th))
+    return math.sqrt(2 * G * math.sin(th) * mass_moment() / (RHO_AIR * drag_lever(th)))
+
+
+def small_angle_k():
+    """Model's equivalent K (v ~ K sqrt(tan th)) near th = 0, handy for the report."""
+    return wind_speed(1.0) / math.sqrt(math.tan(math.radians(1.0)))
+
+
+if __name__ == "__main__":
+    print(f"mass moment  = {mass_moment() * 1e6:.1f} g*mm")
+    print(f"drag lever   = {drag_lever(0) * 1e9:.1f} mm^3 (at 0 deg)")
+    print(f"model K      = {small_angle_k():.2f}  (v ~ K sqrt(tan th) at small angles)\n")
+    print(" angle   wind")
+    for a in (1, 2, 5, 10, 15, 20, 30, 45):
+        print(f" {a:4d}°  {wind_speed(a):5.1f} m/s")
