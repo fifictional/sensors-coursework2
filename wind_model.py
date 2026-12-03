@@ -63,8 +63,14 @@ def drag_lever(theta):
 
 
 def wind_speed(theta_deg, k=None):
-    """Wind speed [m/s] for a steady pendulum angle [deg]. Sign of the angle is ignored."""
+    """Wind speed [m/s] for a steady pendulum angle [deg]. Sign of the angle is ignored.
+
+    Returns None for |angle| >= 90 deg: the pendulum is horizontal or beyond, where
+    the model (v ~ K*sqrt(tan th)) goes imaginary / infinite and is meaningless.
+    """
     th = math.radians(abs(theta_deg))
+    if th >= math.pi / 2:
+        return None
     if th == 0:
         return 0.0
     k = K_CALIBRATED if k is None else k
