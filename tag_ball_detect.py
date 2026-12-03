@@ -161,9 +161,10 @@ def main():
             b_s = f"ball=({ball[0]},{ball[1]}) r={ball[2]}" if ball else "ball=--"
             msg = f"t={t:.3f}s {ang_s}  {tdesc('top', top)}  {tdesc('bot', bot)}  {b_s}  fps={fps:.1f}"
 
-            if args.headless and not args.stream:
+            if args.headless:
                 print(msg)
-                continue
+                if not args.stream:
+                    continue
 
             view = frame.copy()
             for g in tags.values():
@@ -188,8 +189,8 @@ def main():
                 if ok:
                     with stream["lock"]:
                         stream["jpg"] = jpg.tobytes()
-                print(msg)
-                continue
+                if args.headless:
+                    continue
 
             cv2.imshow("tags + ball", view)
 
