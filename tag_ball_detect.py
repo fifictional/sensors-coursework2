@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """
-Test detection of the two pendulum AprilTags + a green ball, in one window.
+Test detection of the two pendulum AprilTags + a yellow ball, in one window.
 
 Reports per frame:
   * the two tags' centres and IDs (top = pivot, bottom = bob)
   * the pendulum angle from the top->bottom line (or one tag's rotation as a fallback)
-  * the green ball's centre and radius
+  * the yellow ball's centre and radius
 
 No CSV, no speed/distance calculations - just detection, so you can check the rig.
 
@@ -29,13 +29,13 @@ import numpy as np
 
 import apriltag_detect as ad
 
-# Green ball HSV range (same as ball_detect.py). H 0-179, S 0-255, V 0-255.
-GREEN_RANGES = [((40, 70, 50), (85, 255, 255))]
+# Yellow ball HSV range (same as ball_detect.py). H 0-179, S 0-255, V 0-255.
+YELLOW_RANGES = [((22, 100, 100), (35, 255, 255))]
 
 
-def green_mask(hsv):
+def yellow_mask(hsv):
     mask = np.zeros(hsv.shape[:2], np.uint8)
-    for lo, hi in GREEN_RANGES:
+    for lo, hi in YELLOW_RANGES:
         mask |= cv2.inRange(hsv, np.array(lo), np.array(hi))
     k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
     mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, k)
@@ -68,7 +68,7 @@ def main():
     ap.add_argument("--exposure-us", type=int, help="fixed exposure time in microseconds")
     ap.add_argument("--gain", type=float, default=4.0, help="analogue gain with --exposure-us")
     ap.add_argument("--zero-angle", type=float, default=0.0, help="line angle (deg) at rest")
-    ap.add_argument("--min-radius", type=float, default=8, help="ignore green blobs smaller than this (px)")
+    ap.add_argument("--min-radius", type=float, default=8, help="ignore yellow blobs smaller than this (px)")
     ap.add_argument("--min-circularity", type=float, default=0.6, help="how round the ball must be (0-1)")
     args = ap.parse_args()
 
@@ -146,7 +146,7 @@ def main():
                     angle, src_name = None, ""
 
             hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
-            ball = find_ball(green_mask(hsv), args.min_radius, args.min_circularity)
+            ball = find_ball(yellow_mask(hsv), args.min_radius, args.min_circularity)
 
             now = time.time()
             fps = 1.0 / max(now - t_prev_wall, 1e-6)

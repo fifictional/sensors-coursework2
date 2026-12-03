@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Measure how high the green ball rises in the air jet, above a base position.
+Measure how high the yellow ball rises in the air jet, above a base position.
 
 The ball sits at the bottom of the hose with the fan off; when the jet lifts it,
 its y (downward) decreases. Height = base_y - ball_y, in pixels (and mm if you
@@ -27,13 +27,13 @@ import numpy as np
 
 import apriltag_detect as ad
 
-# Green ball HSV range (same as ball_detect.py). H 0-179, S 0-255, V 0-255.
-GREEN_RANGES = [((40, 70, 50), (85, 255, 255))]
+# Yellow ball HSV range (same as ball_detect.py). H 0-179, S 0-255, V 0-255.
+YELLOW_RANGES = [((22, 100, 100), (35, 255, 255))]
 
 
-def green_mask(hsv):
+def yellow_mask(hsv):
     mask = np.zeros(hsv.shape[:2], np.uint8)
-    for lo, hi in GREEN_RANGES:
+    for lo, hi in YELLOW_RANGES:
         mask |= cv2.inRange(hsv, np.array(lo), np.array(hi))
     k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
     mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, k)
@@ -63,7 +63,7 @@ def main():
     ap.add_argument("--gain", type=float, default=4.0, help="analogue gain with --exposure-us")
     ap.add_argument("--base-y", type=float, help="ball's resting y in px (press b to set it live)")
     ap.add_argument("--px-per-mm", type=float, help="optional pixel scale, to report height in mm")
-    ap.add_argument("--min-radius", type=float, default=8, help="ignore green blobs smaller than this (px)")
+    ap.add_argument("--min-radius", type=float, default=8, help="ignore yellow blobs smaller than this (px)")
     ap.add_argument("--min-circularity", type=float, default=0.6, help="how round the ball must be (0-1)")
     ap.add_argument("--csv", help="log t, x, y, r, height_px, height_mm per frame")
     args = ap.parse_args()
@@ -86,7 +86,7 @@ def main():
                 break
 
             hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
-            ball = find_ball(green_mask(hsv), args.min_radius, args.min_circularity)
+            ball = find_ball(yellow_mask(hsv), args.min_radius, args.min_circularity)
 
             height_px = (base_y - ball[1]) if (ball is not None and base_y is not None) else None
             height_mm = (height_px / args.px_per_mm) if (height_px is not None and args.px_per_mm) else None
