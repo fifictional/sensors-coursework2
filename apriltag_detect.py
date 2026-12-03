@@ -22,7 +22,13 @@ Tags: print tag36h11 IDs 0 and 1 (e.g. from github.com/AprilRobotics/apriltag-im
 keep the white border around the black square, glue flat. --tag-size-mm is the
 black square's edge length.
 
-In the preview window:  s -> snapshot,  q -> quit
+Pendulum angle:
+  * both tags visible -> angle of the top->bottom line (most accurate)
+  * only one visible  -> that tag's own rotation (both tags turn with the pendulum)
+  Press z while the pendulum hangs still to zero out camera/tag tilt; the line offset is
+  printed so you can pass it next time with --zero-angle.
+
+In the preview window:  z -> zero (pendulum at rest),  s -> snapshot,  q -> quit
 
 Install on the Pi:  sudo apt install -y python3-picamera2 python3-opencv
 """
@@ -140,6 +146,8 @@ def main():
     ap.add_argument("--width", type=int, default=1280)
     ap.add_argument("--height", type=int, default=720)
     ap.add_argument("--headless", action="store_true", help="no preview window")
+    ap.add_argument("--zero-angle", type=float, default=0.0,
+                    help="raw line angle (deg) when hanging still, as printed by pressing z")
     args = ap.parse_args()
 
     K = dist = None
@@ -156,10 +164,12 @@ def main():
     if args.csv:
         log_f = open(args.csv, "w", newline="")
         log = csv.writer(log_f)
-        log.writerow(["t", "angle_deg",
+        log.writerow(["t", "angle_deg", "angle_src", "raw_line_deg",
                       "top_id", "top_x", "top_y", "top_rot_deg", "top_dist_mm",
                       "bot_id", "bot_x", "bot_y", "bot_rot_deg", "bot_dist_mm"])
 
+    zero = {"line": args.zero_angle, "rot": {}}  # rest-position offsets
+    peak = {"min": None, "max": None}            # swing extremes since last zero
     t_prev_wall = time.time()
     try:
         while True:
@@ -186,7 +196,18 @@ def main():
                 top = by_y[0] if len(by_y) >= 2 else None
                 bot = by_y[-1] if len(by_y) >= 2 else (by_y[0] if by_y else None)
 
-            angle = pendulum_angle(top["centre"], bot["centre"]) if top and bot else None
+            raw_line = pendulum_angle(top["centre"], bot["centre"]) if top and bot else None
+            if raw_line is not None:
+                angle, src_name = raw_line - zero["line"], "line"
+            else:  # fallback: rotation of whichever tag we can see (prefer the bottom one)
+                g = bot or top
+                if g is not None:
+                    angle, src_name = g["rot"] - zero["rot"].get(g["id"], 0.0), f"tag{g['id']}"
+                else:
+                    angle, src_name = None, ""
+            if angle is not None:
+                peak["min"] = angle if peak["min"] is None else min(peak["min"], angle)
+                peak["max"] = angle if peak["max"] is None else max(peak["max"], angle)
 
             now = time.time()
             fps = 1.0 / max(now - t_prev_wall, 1e-6)
@@ -198,11 +219,12 @@ def main():
                 s = f"{name}#{g['id']}=({g['centre'][0]:.0f},{g['centre'][1]:.0f}) rot={g['rot']:+.1f}"
                 return s + (f" d={g['dist']:.0f}mm" if g["dist"] else "")
 
-            ang_s = f"angle={angle:+.2f}deg" if angle is not None else "angle=--"
+            ang_s = f"angle={angle:+.2f}deg({src_name})" if angle is not None else "angle=--"
             msg = f"t={t:.3f}s {ang_s}  {desc('top', top)}  {desc('bot', bot)}  fps={fps:.1f}"
 
             if log:
-                row = [f"{t:.4f}", f"{angle:.3f}" if angle is not None else ""]
+                row = [f"{t:.4f}", f"{angle:.3f}" if angle is not None else "", src_name,
+                       f"{raw_line:.3f}" if raw_line is not None else ""]
                 for g in (top, bot):
                     if g is None:
                         row += [""] * 5
@@ -226,14 +248,36 @@ def main():
                             cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 0), 2)
             if top and bot:
                 p1, p2 = tuple(top["centre"].astype(int)), tuple(bot["centre"].astype(int))
+                length = int(np.hypot(p2[0] - p1[0], p2[1] - p1[1]))
+                # rest direction (vertical, corrected by the zero offset); cv2 angles: 90 = down
+                rest_dir = 90 - zero["line"]
+                rest_end = (int(p1[0] + length * math.cos(math.radians(rest_dir))),
+                            int(p1[1] + length * math.sin(math.radians(rest_dir))))
+                cv2.line(view, p1, rest_end, (160, 160, 160), 1)
                 cv2.line(view, p1, p2, (255, 255, 0), 2)
-                cv2.line(view, p1, (p1[0], p2[1]), (128, 128, 128), 1)  # vertical reference
+                r = max(length // 3, 20)
+                cv2.ellipse(view, p1, (r, r), 0, rest_dir, 90 - raw_line, (0, 200, 255), 3)
+
+            # big angle readout
+            big = f"{angle:+.1f} deg" if angle is not None else "-- deg"
+            (tw, th), _ = cv2.getTextSize(big, cv2.FONT_HERSHEY_SIMPLEX, 2.0, 4)
+            cv2.rectangle(view, (5, 45), (25 + tw, 70 + th), (0, 0, 0), -1)
+            cv2.putText(view, big, (15, 55 + th), cv2.FONT_HERSHEY_SIMPLEX, 2.0, (0, 200, 255), 4)
+            if peak["min"] is not None:
+                cv2.putText(view, f"swing {peak['min']:+.1f} .. {peak['max']:+.1f} deg  [{src_name}]",
+                            (15, 100 + th), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 200, 255), 2)
             cv2.putText(view, msg, (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 255, 255), 2)
             cv2.imshow("apriltag detect", view)
 
             key = cv2.waitKey(1) & 0xFF
             if key == ord("q"):
                 break
+            if key == ord("z"):
+                if raw_line is not None:
+                    zero["line"] = raw_line
+                    print(f"zeroed - reuse next time with:  --zero-angle {raw_line:.3f}")
+                zero["rot"] = {g["id"]: g["rot"] for g in tags.values()}
+                peak = {"min": None, "max": None}
             if key == ord("s"):
                 fn = f"snapshot_{int(now)}.jpg"
                 cv2.imwrite(fn, view)
