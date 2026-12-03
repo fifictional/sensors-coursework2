@@ -45,22 +45,28 @@ drag coefficients, so we fit the real `K` against the wind tunnel. Everything fo
 > cross-check, but the authoritative fit is `fit_wind.py` from the angle.
 
 ## Demo day (stream to the logger over serial)
-The logger reads one speed in m/s per line (the last comma field) at 115200 baud, so the Pi just
-prints its wind speed once per frame.
+The logger needs **`speed,uncertainty` per line** (both in m/s, 3 decimals, e.g. `5.237,0.084`)
+streamed at **200 Hz, 115200 baud**, and **Wind Tunnel Logger 1.1.0 or newer** (older versions
+read only the last number, i.e. your uncertainty as the speed). `apriltag_detect.py --serial` does
+this for you: a background thread re-sends the newest speed + uncertainty at 200 Hz whatever the
+camera's frame rate is.
 
-1. Plug the USB-UART adapter into the laptop and note its port
-   (`/dev/cu.usbserial-*` or `/dev/cu.usbmodem*`).
+1. Plug the USB cable into the laptop and note its port
+   (`/dev/cu.usbserial-*` / `/dev/cu.usbmodem*` on macOS, `/dev/ttyUSB*` on Linux).
 2. On the Pi (headless is fine), with the pendulum zeroed:
    ```
-   python3 apriltag_detect.py --top-id <T> --bottom-id <B> --k <K> --serial /dev/serial0 --headless
+   python3 apriltag_detect.py --top-id <T> --bottom-id <B> --k <K> --serial /dev/ttyUSB0 --headless
    ```
+   (The port name is `/dev/ttyUSB0` for a USB-to-USB cable, `/dev/ttyAMA0` for a USB-to-TTL
+   cable wired to GPIO pins 6/8/10 — check with `ls /dev/tty*`.)
 3. In the logger pick that port for your device and press **Connect**. The Pi's speed appears as
-   the student trace; log it the same way as calibration.
+   the student trace (with its ±uncertainty); log it the same way as calibration.
 
 ## Troubleshooting
 - `fit_wind.py` says *overlap by less than 0.3 s* — the Pi's clock wasn't synced (step 1), or the
   pendulum CSV was written with `--video` (no `epoch`).
-- Logger shows **NO DATA** for the student — check the Pi prints to serial
-  (`--serial /dev/serial0`) and the adapter's RX is on the Pi's TX (swap TX/RX if needed).
-- Logger counts `bad lines` — it is seeing non-numeric lines; `apriltag_detect.py` only sends
-  `3.42`-style lines, so this usually means the wrong port is selected (e.g. a GIGA).
+- Logger shows **NO DATA** for the student — check the Pi prints the `streaming ...` line, the port
+  name matches (`/dev/ttyUSB0` vs `/dev/ttyAMA0`), and the adapter's RX is on the Pi's TX (swap
+  TX/RX if needed).
+- Logger counts `bad lines` or shows the uncertainty as the speed — the logger is older than 1.1.0
+  (upgrade it), or the wrong port is selected.

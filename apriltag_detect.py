@@ -39,6 +39,7 @@ import argparse
 import collections
 import csv
 import math
+import threading
 import time
 
 import cv2
@@ -170,7 +171,7 @@ def main():
     ap.add_argument("--avg-s", type=float, default=3.0,
                     help="seconds of angle to average for the wind speed")
     ap.add_argument("--k", type=float, help="calibrated K for v = K*sqrt(tan(angle))")
-    ap.add_argument("--serial", help="also stream the wind speed (m/s, one value per line) to this serial port")
+    ap.add_argument("--serial", help="stream 'speed,uncertainty' (m/s) to this serial port at 200 Hz")
     ap.add_argument("--serial-baud", type=int, default=115200)
     ap.add_argument("--zero-angle", type=float, default=0.0,
                     help="raw line angle (deg) when hanging still, as printed by pressing z")
@@ -187,17 +188,32 @@ def main():
     src = Source(args)
 
     ser = None
+    stop = threading.Event()
+    latest = [(0.0, 0.0)]  # newest (speed_mps, uncertainty_mps), shared with the sender thread
     if args.serial:
         import serial
         ser = serial.Serial(args.serial, args.serial_baud, timeout=1)
-        print(f"streaming wind speed (m/s) to {args.serial} @ {args.serial_baud} baud "
-              "(one value per line; the Wind Tunnel Logger reads the last comma field)")
+
+        def sender():
+            start = time.monotonic()
+            n = 0
+            while not stop.is_set():
+                speed, unc = latest[0]
+                try:
+                    ser.write(f"{speed:.3f},{unc:.3f}\n".encode())
+                except Exception:
+                    break
+                n += 1
+                time.sleep(max(0.0, start + n / 200.0 - time.monotonic()))
+
+        threading.Thread(target=sender, daemon=True).start()
+        print(f"streaming 'speed,uncertainty' (m/s) to {args.serial} @ {args.serial_baud} baud at 200 Hz")
 
     log = None
     if args.csv:
         log_f = open(args.csv, "w", newline="")
         log = csv.writer(log_f)
-        log.writerow(["t", "epoch", "angle_deg", "angle_src", "raw_line_deg", "angle_avg_deg", "wind_mps",
+        log.writerow(["t", "epoch", "angle_deg", "angle_src", "raw_line_deg", "angle_avg_deg", "wind_mps", "wind_unc_mps",
                       "top_id", "top_x", "top_y", "top_rot_deg", "top_dist_mm",
                       "bot_id", "bot_x", "bot_y", "bot_rot_deg", "bot_dist_mm"])
 
@@ -248,8 +264,12 @@ def main():
                 history.popleft()
             angle_avg = sum(a for _, a in history) / len(history) if history else None
             wind = wind_model.wind_speed(angle_avg, args.k) if angle_avg is not None else None
-            if ser is not None and wind is not None:
-                ser.write(f"{wind:.3f}\n".encode())
+
+            # uncertainty = sample std of the instantaneous wind over the same window
+            wind_hist = [w for w in (wind_model.wind_speed(a, args.k) for _, a in history) if w is not None]
+            uncertainty = float(np.std(wind_hist, ddof=1)) if len(wind_hist) >= 2 else 0.0
+            if wind is not None:
+                latest[0] = (wind, uncertainty)
 
             if angle is not None:
                 peak["min"] = angle if peak["min"] is None else min(peak["min"], angle)
@@ -267,7 +287,7 @@ def main():
 
             ang_s = f"angle={angle:+.2f}deg({src_name})" if angle is not None else "angle=--"
             if wind is not None:
-                ang_s += f" avg={angle_avg:+.2f} wind={wind:.2f}m/s"
+                ang_s += f" avg={angle_avg:+.2f} wind={wind:.2f}±{uncertainty:.2f}m/s"
             msg = f"t={t:.3f}s {ang_s}  {desc('top', top)}  {desc('bot', bot)}  fps={fps:.1f}"
 
             if log:
@@ -275,7 +295,8 @@ def main():
                        f"{angle:.3f}" if angle is not None else "", src_name,
                        f"{raw_line:.3f}" if raw_line is not None else "",
                        f"{angle_avg:.3f}" if angle_avg is not None else "",
-                       f"{wind:.3f}" if wind is not None else ""]
+                       f"{wind:.3f}" if wind is not None else "",
+                       f"{uncertainty:.3f}" if wind is not None else ""]
                 for g in (top, bot):
                     if g is None:
                         row += [""] * 5
@@ -355,6 +376,7 @@ def main():
     except KeyboardInterrupt:
         pass
     finally:
+        stop.set()
         src.close()
         if ser is not None:
             ser.close()
