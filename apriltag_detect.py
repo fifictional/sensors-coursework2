@@ -267,6 +267,12 @@ def main():
                 cv2.putText(view, f"swing {peak['min']:+.1f} .. {peak['max']:+.1f} deg  [{src_name}]",
                             (15, 100 + th), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 200, 255), 2)
             cv2.putText(view, msg, (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 255, 255), 2)
+            missing = [f"{n} id {i}" for n, i in (("top", args.top_id), ("bottom", args.bottom_id))
+                       if i is not None and i not in tags]
+            if missing and tags:
+                warn = f"not seeing {', '.join(missing)} - visible ids: {sorted(tags)}"
+                cv2.putText(view, warn, (10, view.shape[0] - 20), cv2.FONT_HERSHEY_SIMPLEX,
+                            0.7, (0, 0, 255), 2)
             cv2.imshow("apriltag detect", view)
 
             key = cv2.waitKey(1) & 0xFF
