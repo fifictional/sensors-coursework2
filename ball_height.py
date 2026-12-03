@@ -56,8 +56,8 @@ def find_ball(mask, min_r, min_circ):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--video", help="process a video file instead of the camera")
-    ap.add_argument("--width", type=int, default=1280)
-    ap.add_argument("--height", type=int, default=720)
+    ap.add_argument("--width", type=int, default=640)
+    ap.add_argument("--height", type=int, default=480)
     ap.add_argument("--headless", action="store_true", help="no preview window")
     ap.add_argument("--exposure-us", type=int, help="fixed exposure time in microseconds")
     ap.add_argument("--gain", type=float, default=4.0, help="analogue gain with --exposure-us")

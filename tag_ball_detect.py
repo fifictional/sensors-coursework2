@@ -61,8 +61,8 @@ def main():
     ap.add_argument("--top-id", type=int, help="ID of the tag at the pivot")
     ap.add_argument("--bottom-id", type=int, help="ID of the tag at the bottom of the pendulum")
     ap.add_argument("--video", help="process a video file instead of the camera")
-    ap.add_argument("--width", type=int, default=1280)
-    ap.add_argument("--height", type=int, default=720)
+    ap.add_argument("--width", type=int, default=640)
+    ap.add_argument("--height", type=int, default=480)
     ap.add_argument("--headless", action="store_true", help="no preview window")
     ap.add_argument("--stream", type=int, help="serve the annotated feed as MJPEG on this port (open in a browser)")
     ap.add_argument("--exposure-us", type=int, help="fixed exposure time in microseconds")
@@ -185,7 +185,10 @@ def main():
             cv2.putText(view, msg, (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 255, 255), 2)
 
             if args.stream:
-                ok, jpg = cv2.imencode(".jpg", view, [cv2.IMWRITE_JPEG_QUALITY, 80])
+                out = view
+                if view.shape[1] > 640:
+                    out = cv2.resize(view, (640, int(view.shape[0] * 640 / view.shape[1])))
+                ok, jpg = cv2.imencode(".jpg", out, [cv2.IMWRITE_JPEG_QUALITY, 70])
                 if ok:
                     with stream["lock"]:
                         stream["jpg"] = jpg.tobytes()
