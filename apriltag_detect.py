@@ -171,7 +171,9 @@ def main():
     ap.add_argument("--avg-s", type=float, default=3.0,
                     help="seconds of angle to average for the wind speed")
     ap.add_argument("--k", type=float, help="calibrated K for v = K*sqrt(tan(angle))")
-    ap.add_argument("--serial", help="stream 'speed,uncertainty' (m/s) to this serial port at 200 Hz")
+    ap.add_argument("--serial", help="stream the wind speed (m/s) to this serial port at 200 Hz")
+    ap.add_argument("--serial-uncertainty", action="store_true",
+                    help="also send the uncertainty on each line (needs Wind Tunnel Logger 1.1.0+)")
     ap.add_argument("--serial-baud", type=int, default=115200)
     ap.add_argument("--zero-angle", type=float, default=0.0,
                     help="raw line angle (deg) when hanging still, as printed by pressing z")
@@ -199,15 +201,17 @@ def main():
             n = 0
             while not stop.is_set():
                 speed, unc = latest[0]
+                line = f"{speed:.3f},{unc:.3f}\n" if args.serial_uncertainty else f"{speed:.3f}\n"
                 try:
-                    ser.write(f"{speed:.3f},{unc:.3f}\n".encode())
+                    ser.write(line.encode())
                 except Exception:
                     break
                 n += 1
                 time.sleep(max(0.0, start + n / 200.0 - time.monotonic()))
 
         threading.Thread(target=sender, daemon=True).start()
-        print(f"streaming 'speed,uncertainty' (m/s) to {args.serial} @ {args.serial_baud} baud at 200 Hz")
+        fmt = "speed,uncertainty" if args.serial_uncertainty else "speed"
+        print(f"streaming '{fmt}' (m/s) to {args.serial} @ {args.serial_baud} baud at 200 Hz")
 
     log = None
     if args.csv:

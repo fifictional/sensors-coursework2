@@ -45,11 +45,13 @@ drag coefficients, so we fit the real `K` against the wind tunnel. Everything fo
 > cross-check, but the authoritative fit is `fit_wind.py` from the angle.
 
 ## Demo day (stream to the logger over serial)
-The logger needs **`speed,uncertainty` per line** (both in m/s, 3 decimals, e.g. `5.237,0.084`)
-streamed at **200 Hz, 115200 baud**, and **Wind Tunnel Logger 1.1.0 or newer** (older versions
-read only the last number, i.e. your uncertainty as the speed). `apriltag_detect.py --serial` does
-this for you: a background thread re-sends the newest speed + uncertainty at 200 Hz whatever the
-camera's frame rate is.
+The logger expects one line per sample at **200 Hz, 115200 baud**. The Pi's camera gives fewer
+frames per second, so `apriltag_detect.py --serial` runs a background thread that re-sends the
+newest speed at 200 Hz.
+
+- **Logger ≤ 1.0.1** (what's released now): send just the speed — `apriltag_detect.py --serial ...`.
+- **Logger ≥ 1.1.0** (when it's out): also send the uncertainty — add `--serial-uncertainty`;
+  each line is then `speed,uncertainty` in m/s.
 
 1. Plug the USB cable into the laptop and note its port
    (`/dev/cu.usbserial-*` / `/dev/cu.usbmodem*` on macOS, `/dev/ttyUSB*` on Linux).
@@ -60,7 +62,7 @@ camera's frame rate is.
    (The port name is `/dev/ttyUSB0` for a USB-to-USB cable, `/dev/ttyAMA0` for a USB-to-TTL
    cable wired to GPIO pins 6/8/10 — check with `ls /dev/tty*`.)
 3. In the logger pick that port for your device and press **Connect**. The Pi's speed appears as
-   the student trace (with its ±uncertainty); log it the same way as calibration.
+   the student trace; log it the same way as calibration.
 
 ## Troubleshooting
 - `fit_wind.py` says *overlap by less than 0.3 s* — the Pi's clock wasn't synced (step 1), or the
