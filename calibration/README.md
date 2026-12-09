@@ -31,8 +31,23 @@ python3 collect_data.py --top-id <T> --bottom-id <B> --serial /dev/ttyAMA0 --hea
 Start it with the **fan OFF** (it zeroes for 3 s), press **Start Logging** in the logger, then
 type the fan setting + Enter at each step (`max`, `3/4`, `off` ...), and `q` + Enter at the end.
 Give the calibrator **both** the `runs/cal1_*` files **and** the logger's three `_vdas/_student/_aligned` CSVs.
-The `sent_speed_mps` column and the logger's `_student.csv` are the same numbers on the Pi's and
+The `sent_1`/`sent_2` columns and the logger's `_student.csv` are the same numbers on the Pi's and
 the laptop's clocks, so the clock offset can be measured exactly even if NTP was off.
+
+### Guided calibration run (recommended)
+On the Pi (Wind Tunnel Logger **1.1.0** on the laptop):
+```
+python3 collect_data.py --top-id <T> --bottom-id <B> --serial /dev/ttyUSB0 --headless --stream 8000 \
+        --exposure-us 4000 --gain 8 --protocol cal --stream-raw --name cal1
+```
+- `--protocol cal` (also `cal2`, `dyn`, `low`) prints `>>> STEP n: set fan to X m/s for 30 s` and
+  labels every row; set the knob from the logger's tunnel reading. Typed text adds a comment.
+- `--stream-raw` sends `angle_deg,ball_height_px` instead of a speed, so the raw data is also in
+  the logger's `_student.csv` on the laptop (nothing to copy off the Pi). Calibration only.
+- When it says `PROTOCOL DONE`: **Stop & Save** in the logger, then `q` on the Pi.
+- Check it straight away on the laptop:
+  `python3 calibration/check_run.py ~/Documents/"Wind Tunnel Logger"/logs/<run>` ->
+  a step table, `PROBLEMS: none` if the run is usable, `<run>_check.png` and `<run>_plateaus.csv`.
 
 ## Calibration day (pendulum only, apriltag_detect.py)
 1. **Sync the Pi clock** so its `epoch` matches the laptop:

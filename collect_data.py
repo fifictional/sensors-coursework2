@@ -28,6 +28,15 @@ For the first --zero-s seconds (default 3) the fan must be OFF: the script takes
 pendulum line angle and the ball's resting y as the zero / base. Raw values are logged too,
 so this can be redone offline.
 
+Calibration runs (recommended):
+    python3 collect_data.py ... --protocol cal --stream-raw --name cal1
+  --protocol cal|cal2|dyn|low  prints which fan speed to set and when (set the knob using the
+                               logger's tunnel reading), and labels every row with the step.
+  --stream-raw                 sends 'angle_deg,ball_height_px' to the logger instead of a speed,
+                               so the raw data is also in the logger's _student.csv on the laptop
+                               (on the laptop's clock). Needs logger 1.1.0. Not for the assessment!
+  Check the run right after Stop & Save:  python3 calibration/check_run.py <logger run>
+
 While it runs, type in the terminal (then Enter):
     z            re-zero pendulum + ball base (fan OFF), over the next --zero-s seconds
     q            stop and save
@@ -66,12 +75,20 @@ BALL_COLOURS = {
     "blue":   [((95, 120, 50), (130, 255, 255))],
 }
 
+# Fan profiles for --protocol: (what to set, seconds). Labels go into the 'note' column.
+PROTOCOLS = {
+    "cal":  [("off", 20)] + [(f"{v} m/s", 30) for v in (2, 3, 4, 6, 8, 10, 8, 6, 4, 3, 2)] + [("off", 20)],
+    "cal2": [("off", 20)] + [(f"{v} m/s", 30) for v in (6, 2, 10, 4, 8, 3)] + [("off", 20)],
+    "dyn":  [("off", 10)] + [(f"{v} m/s", 10) for v in (2, 10, 4, 8, 2)] + [("off", 15)],
+    "low":  [("off", 20)] + [(f"{v} m/s", 20) for v in (1.5, 2, 2.5, 3, 3.5, 4, 5)] + [("off", 20)],
+}
+
 HEADER = [
     "t", "epoch", "angle_deg", "angle_src", "raw_line_deg",
     "top_id", "top_x", "top_y", "top_rot_deg", "top_px",
     "bot_id", "bot_x", "bot_y", "bot_rot_deg", "bot_px",
     "ball_x", "ball_y", "ball_r", "ball_height_px", "ball_height_mm",
-    "sent_speed_mps", "sent_unc_mps", "note",
+    "sent_1", "sent_2", "note",
 ]
 
 
@@ -148,6 +165,11 @@ def main():
     ap.add_argument("--base-y", type=float, help="skip auto-zero: ball's resting y, px")
     ap.add_argument("--k", type=float, help="calibrated K for the streamed speed (default: model)")
     ap.add_argument("--avg-s", type=float, default=1.0, help="averaging window of the streamed speed")
+    ap.add_argument("--protocol", choices=PROTOCOLS.keys(),
+                    help="guided fan profile: tells you what to set and when, labels each step")
+    ap.add_argument("--stream-raw", action="store_true",
+                    help="send 'angle_deg,ball_height_px' to the logger instead of 'speed,uncertainty' "
+                         "(calibration runs: the raw data then lands in the logger's CSVs on the laptop)")
     ap.add_argument("--serial", help="serial port to stream to the logger, e.g. /dev/ttyAMA0")
     ap.add_argument("--serial-baud", type=int, default=115200)
     ap.add_argument("--headless", action="store_true", help="no preview window (SSH)")
@@ -196,7 +218,8 @@ def main():
                 time.sleep(max(0.0, start + n / 200.0 - time.monotonic()))
 
         threading.Thread(target=sender, daemon=True).start()
-        print(f"streaming 'speed,uncertainty' to {args.serial} @ {args.serial_baud} baud, 200 Hz")
+        fmt = "angle_deg,ball_height_px (RAW - calibration only)" if args.stream_raw else "speed,uncertainty"
+        print(f"streaming '{fmt}' to {args.serial} @ {args.serial_baud} baud, 200 Hz")
 
     # ---- terminal commands (works over SSH)
     commands = []
@@ -230,6 +253,9 @@ def main():
     zero_buf = {"line": [], "ball": []}
     zero_rot = {}
     note = ""
+    typed = None                    # a note typed during the current protocol step
+    proto = PROTOCOLS.get(args.protocol) if args.protocol else None
+    proto_t0, proto_step, proto_done = None, -1, False
     history = []                    # (t, angle) for the streamed speed
     n_frames = n_line = n_ball = 0
     t_first = t_last = None
@@ -296,6 +322,11 @@ def main():
                         print("  WARNING: no ball seen while zeroing - check lighting / --min-radius")
                     zeroing_until, zero_buf = None, {"line": [], "ball": []}
                     history.clear()
+                    if proto and proto_t0 is None:
+                        proto_t0 = t
+                        total = sum(d for _, d in proto)
+                        print(f"\n>>> press START LOGGING in the logger now. Protocol '{args.protocol}': "
+                              f"{len(proto)} steps, {total // 60:.0f} min {total % 60:.0f} s")
 
             # -------- angle (line, or one tag's rotation as a fallback)
             if raw_line is not None:
@@ -317,12 +348,35 @@ def main():
                 history.append((t, angle))
             while history and history[0][0] < t - args.avg_s:
                 history.pop(0)
-            if history:
+            if history and not args.stream_raw:
                 speeds = [w for w in (wind_model.wind_speed(a, args.k) for _, a in history) if w is not None]
                 avg = wind_model.wind_speed(sum(a for _, a in history) / len(history), args.k)
                 if avg is not None:
                     latest[0] = (avg, float(np.std(speeds, ddof=1)) if len(speeds) >= 2 else 0.0)
+            if args.stream_raw:     # calibration: raw angle + ball height (last valid values)
+                old_a, old_h = latest[0]
+                latest[0] = (angle if angle is not None else old_a,
+                             max(height_px, 0.0) if height_px is not None else old_h)
             speed, unc = latest[0]
+
+            # -------- guided protocol
+            step_s = ""
+            if proto_t0 is not None and not proto_done:
+                el, i = t - proto_t0, 0
+                while i < len(proto) and el >= proto[i][1]:
+                    el -= proto[i][1]
+                    i += 1
+                if i >= len(proto):
+                    proto_done, note = True, "done"
+                    print("\n>>> PROTOCOL DONE: fan OFF, press STOP & SAVE in the logger, then type q\n")
+                else:
+                    if i != proto_step:
+                        proto_step, typed = i, None
+                        nxt = proto[i + 1][0] if i + 1 < len(proto) else "end"
+                        print(f"\n>>> STEP {i + 1}/{len(proto)}: set fan to {proto[i][0].upper()} "
+                              f"for {proto[i][1]} s   (next: {nxt})\n")
+                    note = proto[i][0] if typed is None else f"{proto[i][0]} | {typed}"
+                    step_s = f" {proto[i][1] - el:.0f}s left"
 
             # -------- commands
             while commands:
@@ -333,6 +387,9 @@ def main():
                     zeroing_until = t + args.zero_s
                     zero_buf = {"line": [], "ball": []}
                     print(f"re-zeroing for {args.zero_s:g} s - fan OFF")
+                elif cmd and proto_t0 is not None and not proto_done:
+                    typed = cmd
+                    print(f"comment '{cmd}' added to this step")
                 elif cmd:
                     note = cmd
                     print(f"note: '{note}' from t={t:.1f}s")
@@ -361,7 +418,7 @@ def main():
             h_s = (f"{height_px:+.0f}px" + (f"/{height_mm:+.1f}mm" if height_mm is not None else "")
                    if height_px is not None else ("ball" if ball else "--"))
             msg = (f"t={t:6.1f}s angle={ang_s} ball={h_s} sent={speed:.2f}±{unc:.2f} "
-                   f"fps={fps:.0f}" + (" ZEROING" if zeroing_until is not None else f" [{note}]"))
+                   f"fps={fps:.0f}" + (" ZEROING" if zeroing_until is not None else f" [{note}{step_s}]"))
             if args.headless and now - last_print > 1.0:
                 ok = f" serial={sent_lines[0]}" if ser else ""
                 print(msg + f" seen: line {100 * n_line / n_frames:.0f}% ball {100 * n_ball / n_frames:.0f}%{ok}")
