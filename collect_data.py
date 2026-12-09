@@ -1,0 +1,408 @@
+#!/usr/bin/env python3
+"""
+collect_data.py - run the WHOLE rig at once and record the raw data for calibration.
+
+One camera sees both sensors:
+  * the pendulum: two AprilTags (top = pivot, bottom = bob) -> pendulum angle
+  * the ball in the tube (fed by the hose): yellow ball -> height above its rest position
+
+Every camera frame is written to a CSV with the RAW measurements (angle, tag positions,
+ball position/height) and the Pi's wall-clock time ('epoch'), so whoever calibrates can fit
+the angle and the ball height against the tunnel's ground truth later, offline. Nothing here
+depends on the calibration: it records what the sensors see.
+
+At the same time it streams 'speed,uncertainty' to the Wind Tunnel Logger (1.1.0+) at
+200 Hz / 115200 baud on the Pi's GPIO serial port, exactly as the demo requires. The speed
+is the pendulum's (uncalibrated unless you pass --k), so you can check live that the rig
+reacts, and the logger's <run>_student.csv records the same numbers on the laptop's clock,
+which lets the calibrator line up the Pi's clock with the laptop's.
+
+Usage (on the Pi, over SSH, fan OFF when it starts):
+    python3 collect_data.py --top-id 0 --bottom-id 1 --serial /dev/ttyAMA0 --headless --stream 8000 --name cal1
+
+    --name cal1        files: runs/cal1_<date>_<time>.csv  and  ..._meta.json
+    --stream 8000      watch the annotated camera view at http://<pi>:8000/ (to aim the camera)
+    --video clip.mp4   process a recorded video instead (laptop test; no epoch, no camera lock)
+
+For the first --zero-s seconds (default 3) the fan must be OFF: the script takes the median
+pendulum line angle and the ball's resting y as the zero / base. Raw values are logged too,
+so this can be redone offline.
+
+While it runs, type in the terminal (then Enter):
+    z            re-zero pendulum + ball base (fan OFF), over the next --zero-s seconds
+    q            stop and save
+    any text     a note, written in the 'note' column of every row from now on
+                 (e.g. type  max  /  3/4  /  off  as you change the fan)
+In the preview window (if not --headless) the keys z and q work too.
+"""
+import argparse
+import csv
+import datetime
+import json
+import os
+import socket
+import statistics
+import subprocess
+import sys
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+import cv2
+import numpy as np
+
+import apriltag_detect as ad
+import tag_ball_detect as tb
+import wind_model
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+
+HEADER = [
+    "t", "epoch", "angle_deg", "angle_src", "raw_line_deg",
+    "top_id", "top_x", "top_y", "top_rot_deg", "top_px",
+    "bot_id", "bot_x", "bot_y", "bot_rot_deg", "bot_px",
+    "ball_x", "ball_y", "ball_r", "ball_height_px", "ball_height_mm",
+    "sent_speed_mps", "sent_unc_mps", "note",
+]
+
+
+def run(cmd):
+    try:
+        return subprocess.run(cmd, capture_output=True, text=True, timeout=3).stdout.strip() or None
+    except Exception:
+        return None
+
+
+def lock_camera(cam):
+    """Freeze exposure, gain and white balance at their current (settled) values, so the
+    ball's colour and the image brightness are the same for the whole run."""
+    md = cam.capture_metadata()
+    ctrl = {"AeEnable": False, "AwbEnable": False}
+    for k in ("ExposureTime", "AnalogueGain", "ColourGains"):
+        if k in md:
+            ctrl[k] = md[k]
+    cam.set_controls(ctrl)
+    time.sleep(0.3)
+    return {k: (list(v) if isinstance(v, tuple) else v) for k, v in ctrl.items()}
+
+
+def side_px(c):
+    """Mean edge length of a tag (px) - with the known tag size this gives px per mm."""
+    return float(np.mean([np.linalg.norm(c[i] - c[(i + 1) % 4]) for i in range(4)]))
+
+
+def start_mjpeg(port, shared):
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(200)
+            self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=frame")
+            self.end_headers()
+            try:
+                while True:
+                    jpg = shared.get("jpg")
+                    if jpg is not None:
+                        self.wfile.write(b"--frame\r\nContent-Type: image/jpeg\r\n\r\n" + jpg + b"\r\n")
+                    time.sleep(0.1)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+
+        def log_message(self, *a):
+            pass
+
+    server = ThreadingHTTPServer(("0.0.0.0", port), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    print(f"camera view: http://{socket.gethostname()}.local:{port}/")
+    return server
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[1])
+    ap.add_argument("--name", default="run", help="file name prefix, e.g. cal1")
+    ap.add_argument("--out-dir", default=os.path.join(HERE, "runs"))
+    ap.add_argument("--family", default="36h11", choices=ad.FAMILIES.keys())
+    ap.add_argument("--top-id", type=int, help="ID of the tag at the pivot")
+    ap.add_argument("--bottom-id", type=int, help="ID of the tag on the bob")
+    ap.add_argument("--tag-size-mm", type=float, default=30.0, help="black square edge, mm")
+    ap.add_argument("--video", help="process a video file instead of the camera")
+    ap.add_argument("--width", type=int, default=640)
+    ap.add_argument("--height", type=int, default=480)
+    ap.add_argument("--exposure-us", type=int, help="fixed exposure time in microseconds")
+    ap.add_argument("--gain", type=float, default=4.0, help="analogue gain with --exposure-us")
+    ap.add_argument("--no-lock", action="store_true",
+                    help="don't freeze exposure/white balance after start-up")
+    ap.add_argument("--min-radius", type=float, default=8, help="smallest ball radius, px")
+    ap.add_argument("--min-circularity", type=float, default=0.6)
+    ap.add_argument("--zero-s", type=float, default=3.0, help="fan-OFF zeroing time at start, s")
+    ap.add_argument("--zero-angle", type=float, help="skip auto-zero: pendulum line angle at rest")
+    ap.add_argument("--base-y", type=float, help="skip auto-zero: ball's resting y, px")
+    ap.add_argument("--k", type=float, help="calibrated K for the streamed speed (default: model)")
+    ap.add_argument("--avg-s", type=float, default=1.0, help="averaging window of the streamed speed")
+    ap.add_argument("--serial", help="serial port to stream to the logger, e.g. /dev/ttyAMA0")
+    ap.add_argument("--serial-baud", type=int, default=115200)
+    ap.add_argument("--headless", action="store_true", help="no preview window (SSH)")
+    ap.add_argument("--stream", type=int, help="serve the annotated view as MJPEG on this port")
+    args = ap.parse_args()
+
+    os.makedirs(args.out_dir, exist_ok=True)
+    stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+    base = os.path.join(args.out_dir, f"{args.name}_{stamp}")
+    csv_path, meta_path = base + ".csv", base + "_meta.json"
+
+    detect = ad.make_detector(args.family)
+    src = ad.Source(args)
+    camera = None
+    if src.cam is not None and not args.no_lock:
+        camera = lock_camera(src.cam)
+        print("camera locked:", camera)
+
+    # ---- serial stream to the Wind Tunnel Logger (speed,uncertainty @ 200 Hz)
+    stop = threading.Event()
+    latest = [(0.0, 0.0)]
+    sent_lines = [0]
+    ser = None
+    if args.serial:
+        import serial
+        ser = serial.Serial(args.serial, args.serial_baud)
+        ser.write(b"# collect_data.py started\n")
+
+        def sender():
+            start, n = time.monotonic(), 0
+            while not stop.is_set():
+                speed, unc = latest[0]
+                try:
+                    ser.write(f"{speed:.3f},{unc:.3f}\n".encode())
+                except Exception as e:
+                    print("serial write failed:", e)
+                    break
+                n += 1
+                sent_lines[0] = n
+                time.sleep(max(0.0, start + n / 200.0 - time.monotonic()))
+
+        threading.Thread(target=sender, daemon=True).start()
+        print(f"streaming 'speed,uncertainty' to {args.serial} @ {args.serial_baud} baud, 200 Hz")
+
+    # ---- terminal commands (works over SSH)
+    commands = []
+
+    def read_stdin():
+        for line in sys.stdin:
+            commands.append(line.strip())
+
+    threading.Thread(target=read_stdin, daemon=True).start()
+
+    shared = {}
+    server = start_mjpeg(args.stream, shared) if args.stream else None
+
+    meta = {
+        "script": "collect_data.py", "started": datetime.datetime.now().astimezone().isoformat(),
+        "host": socket.gethostname(), "git": run(["git", "-C", HERE, "rev-parse", "--short", "HEAD"]),
+        "ntp_synchronized": run(["timedatectl", "show", "-p", "NTPSynchronized", "--value"]),
+        "args": vars(args), "camera_locked": camera, "csv": os.path.basename(csv_path),
+        "wind_model_K": round(wind_model.small_angle_k(), 3),
+    }
+    if meta["ntp_synchronized"] not in (None, "yes"):
+        print("WARNING: the Pi's clock is not NTP-synchronised - run  sudo timedatectl set-ntp true")
+
+    log_f = open(csv_path, "w", newline="")
+    log = csv.writer(log_f)
+    log.writerow(HEADER)
+
+    zero_line = args.zero_angle if args.zero_angle is not None else 0.0
+    base_y = args.base_y
+    zeroing_until = None if (args.zero_angle is not None and args.base_y is not None) else 0.0
+    zero_buf = {"line": [], "ball": []}
+    zero_rot = {}
+    note = ""
+    history = []                    # (t, angle) for the streamed speed
+    n_frames = n_line = n_ball = 0
+    t_first = t_last = None
+    max_gap = 0.0
+    last_print = last_flush = time.monotonic()
+
+    print(f"logging to {csv_path}")
+    if zeroing_until is not None:
+        print(f"zeroing for {args.zero_s:g} s - fan OFF, pendulum still, ball resting")
+    try:
+        while True:
+            t, frame, epoch = src.read()
+            if frame is None:
+                break
+            if zeroing_until == 0.0:
+                zeroing_until = t + args.zero_s
+            n_frames += 1
+            if t_last is not None:
+                max_gap = max(max_gap, t - t_last)
+            t_first = t if t_first is None else t_first
+            t_last = t
+
+            # -------- detect
+            gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+            corners, ids = detect(gray)
+            tags = {}
+            if ids is not None:
+                for c, i in zip(corners, ids.ravel()):
+                    c = c.reshape(4, 2)
+                    centre, rot = ad.tag_info(c)
+                    tags[int(i)] = {"id": int(i), "c": c, "centre": centre, "rot": rot, "px": side_px(c)}
+            if args.top_id is not None or args.bottom_id is not None:
+                top, bot = tags.get(args.top_id), tags.get(args.bottom_id)
+            else:
+                by_y = sorted(tags.values(), key=lambda g: g["centre"][1])
+                top = by_y[0] if len(by_y) >= 2 else None
+                bot = by_y[-1] if len(by_y) >= 2 else (by_y[0] if by_y else None)
+
+            raw_line = ad.pendulum_angle(top["centre"], bot["centre"]) if top and bot else None
+            ball = tb.find_ball(tb.yellow_mask(cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)),
+                                args.min_radius, args.min_circularity)
+            n_line += raw_line is not None
+            n_ball += ball is not None
+
+            # -------- zeroing (fan off)
+            if zeroing_until is not None:
+                if raw_line is not None:
+                    zero_buf["line"].append(raw_line)
+                if ball is not None:
+                    zero_buf["ball"].append(ball[1])
+                for g in tags.values():
+                    zero_rot[g["id"]] = g["rot"]
+                if t >= zeroing_until:
+                    if zero_buf["line"] and args.zero_angle is None:
+                        zero_line = statistics.median(zero_buf["line"])
+                    if zero_buf["ball"] and args.base_y is None:
+                        base_y = float(statistics.median(zero_buf["ball"]))
+                    meta["zero_line_deg"], meta["base_y_px"] = zero_line, base_y
+                    print(f"zeroed: line {zero_line:+.3f} deg ({len(zero_buf['line'])} frames), "
+                          f"ball base y {base_y} ({len(zero_buf['ball'])} frames)")
+                    if not zero_buf["line"]:
+                        print("  WARNING: no pendulum line seen while zeroing - check tag IDs/view")
+                    if not zero_buf["ball"] and args.base_y is None:
+                        print("  WARNING: no ball seen while zeroing - check lighting / --min-radius")
+                    zeroing_until, zero_buf = None, {"line": [], "ball": []}
+                    history.clear()
+
+            # -------- angle (line, or one tag's rotation as a fallback)
+            if raw_line is not None:
+                angle, src_name = raw_line - zero_line, "line"
+            elif bot or top:
+                g = bot or top
+                angle, src_name = g["rot"] - zero_rot.get(g["id"], 0.0), f"tag{g['id']}"
+            else:
+                angle, src_name = None, ""
+
+            # -------- ball height (px above rest; mm via the tag's size as a ruler)
+            scale_tag = top or bot
+            px_per_mm = scale_tag["px"] / args.tag_size_mm if scale_tag else None
+            height_px = base_y - ball[1] if (ball and base_y is not None) else None
+            height_mm = height_px / px_per_mm if (height_px is not None and px_per_mm) else None
+
+            # -------- streamed speed (pendulum only; uncalibrated unless --k)
+            if angle is not None and zeroing_until is None:
+                history.append((t, angle))
+            while history and history[0][0] < t - args.avg_s:
+                history.pop(0)
+            if history:
+                speeds = [w for w in (wind_model.wind_speed(a, args.k) for _, a in history) if w is not None]
+                avg = wind_model.wind_speed(sum(a for _, a in history) / len(history), args.k)
+                if avg is not None:
+                    latest[0] = (avg, float(np.std(speeds, ddof=1)) if len(speeds) >= 2 else 0.0)
+            speed, unc = latest[0]
+
+            # -------- commands
+            while commands:
+                cmd = commands.pop(0)
+                if cmd == "q":
+                    raise KeyboardInterrupt
+                if cmd == "z":
+                    zeroing_until = t + args.zero_s
+                    zero_buf = {"line": [], "ball": []}
+                    print(f"re-zeroing for {args.zero_s:g} s - fan OFF")
+                elif cmd:
+                    note = cmd
+                    print(f"note: '{note}' from t={t:.1f}s")
+
+            # -------- log
+            def f(x, p=3):
+                return "" if x is None else f"{x:.{p}f}"
+
+            row = [f(t, 4), f(epoch, 6), f(angle), src_name, f(raw_line)]
+            for g in (top, bot):
+                row += ([g["id"], f(g["centre"][0], 2), f(g["centre"][1], 2), f(g["rot"]), f(g["px"], 2)]
+                        if g else [""] * 5)
+            row += ([ball[0], ball[1], ball[2]] if ball else ["", "", ""])
+            row += [f(height_px, 1), f(height_mm, 2), f(speed), f(unc),
+                    "zeroing" if zeroing_until is not None else note]
+            log.writerow(row)
+
+            now = time.monotonic()
+            if now - last_flush > 1.0:  # don't lose the run if the Pi crashes / is unplugged
+                log_f.flush()
+                last_flush = now
+
+            # -------- status / view
+            fps = (n_frames - 1) / (t_last - t_first) if t_last and t_last > t_first else 0.0
+            ang_s = f"{angle:+.2f}deg({src_name})" if angle is not None else "--"
+            h_s = (f"{height_px:+.0f}px" + (f"/{height_mm:+.1f}mm" if height_mm is not None else "")
+                   if height_px is not None else ("ball" if ball else "--"))
+            msg = (f"t={t:6.1f}s angle={ang_s} ball={h_s} sent={speed:.2f}±{unc:.2f} "
+                   f"fps={fps:.0f}" + (" ZEROING" if zeroing_until is not None else f" [{note}]"))
+            if args.headless and now - last_print > 1.0:
+                ok = f" serial={sent_lines[0]}" if ser else ""
+                print(msg + f" seen: line {100 * n_line / n_frames:.0f}% ball {100 * n_ball / n_frames:.0f}%{ok}")
+                last_print = now
+            if args.headless and not args.stream:
+                continue
+
+            view = frame.copy()
+            for g in tags.values():
+                cv2.polylines(view, [g["c"].astype(int)], True, (0, 255, 0), 2)
+                cx, cy = g["centre"].astype(int)
+                cv2.putText(view, f"id{g['id']}", (cx + 8, cy - 8), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 0), 2)
+            if top and bot:
+                cv2.line(view, tuple(top["centre"].astype(int)), tuple(bot["centre"].astype(int)), (255, 255, 0), 2)
+            if ball:
+                cv2.circle(view, ball[:2], ball[2], (0, 200, 255), 2)
+            if base_y is not None:
+                cv2.line(view, (0, int(base_y)), (view.shape[1], int(base_y)), (0, 255, 0), 1)
+            cv2.putText(view, msg, (8, 22), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 255), 2)
+            if args.stream:
+                ok, jpg = cv2.imencode(".jpg", view, [cv2.IMWRITE_JPEG_QUALITY, 70])
+                if ok:
+                    shared["jpg"] = jpg.tobytes()
+            if not args.headless:
+                cv2.imshow("collect_data", view)
+                key = cv2.waitKey(1) & 0xFF
+                if key == ord("q"):
+                    break
+                if key == ord("z"):
+                    commands.append("z")
+    except KeyboardInterrupt:
+        pass
+    finally:
+        stop.set()
+        src.close()
+        if ser is not None:
+            ser.close()
+        if server is not None:
+            server.shutdown()
+        log_f.close()
+        dur = (t_last - t_first) if t_last is not None else 0.0
+        meta["summary"] = {
+            "ended": datetime.datetime.now().astimezone().isoformat(),
+            "frames": n_frames, "duration_s": round(dur, 2),
+            "fps": round((n_frames - 1) / dur, 1) if dur > 0 else None,
+            "max_frame_gap_s": round(max_gap, 3),
+            "line_seen_pct": round(100 * n_line / n_frames, 1) if n_frames else 0,
+            "ball_seen_pct": round(100 * n_ball / n_frames, 1) if n_frames else 0,
+            "serial_lines_sent": sent_lines[0] if ser else None,
+        }
+        meta.setdefault("zero_line_deg", zero_line)
+        meta.setdefault("base_y_px", base_y)
+        with open(meta_path, "w") as fh:
+            json.dump(meta, fh, indent=2, default=str)
+        print(f"wrote {csv_path}\n      {meta_path}\n{json.dumps(meta['summary'])}")
+        if not args.headless:
+            cv2.destroyAllWindows()
+
+
+if __name__ == "__main__":
+    main()

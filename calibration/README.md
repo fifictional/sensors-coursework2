@@ -12,13 +12,29 @@ drag coefficients, so we fit the real `K` against the wind tunnel. Everything fo
 
 ## One-time setup
 - **Pi:** camera + tags working in `apriltag_detect.py` (`--top-id` / `--bottom-id`).
-- **Pi serial (for demo day):** a USB-UART adapter — adapter GND → Pi GND, adapter RX → Pi TX
-  (GPIO 14), adapter TX → Pi RX (GPIO 15). Do **not** connect the adapter's 5V/VCC pin.
-  Check the port is there with `ls -l /dev/serial*` (usually `/dev/serial0`).
-- **Laptop:** the Wind Tunnel Logger installed (`python3 -m wind_tunnel_logger`), and
+- **Pi serial (official set-up, [pi_serial_cable](https://github.com/Dkaka/COMP0219_Tutorials/tree/main/pi_serial_cable)):**
+  Adafruit USB-TTL cable, Pi powered off: black → pin 6 (GND), white → pin 8 (TXD), green → pin 10
+  (RXD), **red → nothing (tape it)**. Once: `echo "dtparam=uart0=on" | sudo tee -a /boot/firmware/config.txt`,
+  reboot, check `ls -l /dev/ttyAMA0`. The port is always **`/dev/ttyAMA0`** on the Pi.
+- **Laptop:** Wind Tunnel Logger **1.1.0 or newer** (released 3 Dec; needed for `speed,uncertainty`) (`python3 -m wind_tunnel_logger`), and
   `numpy` + `matplotlib` (already in `/opt/miniconda3/bin/python3`).
 
-## Calibration day
+## Collecting the calibration data (whole rig: pendulum + ball)
+`collect_data.py` (repo root) runs both sensors from one camera and logs the **raw** values
+per frame (`angle_deg`, `raw_line_deg`, tag positions/sizes, `ball_y`, `ball_height_px/_mm`,
+`epoch`, a typed `note`), streams `speed,uncertainty` to the logger at 200 Hz, and writes
+`runs/<name>_<time>.csv` + `_meta.json` (zero, ball base, camera settings, fps, NTP status).
+
+```
+python3 collect_data.py --top-id <T> --bottom-id <B> --serial /dev/ttyAMA0 --headless --stream 8000 --name cal1
+```
+Start it with the **fan OFF** (it zeroes for 3 s), press **Start Logging** in the logger, then
+type the fan setting + Enter at each step (`max`, `3/4`, `off` ...), and `q` + Enter at the end.
+Give the calibrator **both** the `runs/cal1_*` files **and** the logger's three `_vdas/_student/_aligned` CSVs.
+The `sent_speed_mps` column and the logger's `_student.csv` are the same numbers on the Pi's and
+the laptop's clocks, so the clock offset can be measured exactly even if NTP was off.
+
+## Calibration day (pendulum only, apriltag_detect.py)
 1. **Sync the Pi clock** so its `epoch` matches the laptop:
    `sudo timedatectl set-ntp true` then check `timedatectl`.
 2. **Start the logger** on the laptop. With the fan OFF wait for it to zero the tunnel
@@ -49,26 +65,22 @@ The logger expects one line per sample at **200 Hz, 115200 baud**. The Pi's came
 frames per second, so `apriltag_detect.py --serial` runs a background thread that re-sends the
 newest speed at 200 Hz.
 
-- **Logger ≤ 1.0.1** (what's released now): send just the speed — `apriltag_detect.py --serial ...`.
-- **Logger ≥ 1.1.0** (when it's out): also send the uncertainty — add `--serial-uncertainty`;
-  each line is then `speed,uncertainty` in m/s.
+The demo requires **`speed,uncertainty`** on each line (logger 1.1.0+), so always add
+`--serial-uncertainty` to `apriltag_detect.py`. (`collect_data.py` always sends both.)
 
-1. Plug the USB cable into the laptop and note its port
-   (`/dev/cu.usbserial-*` / `/dev/cu.usbmodem*` on macOS, `/dev/ttyUSB*` on Linux).
+1. Plug the cable's USB plug into the laptop; in the logger it shows as *CP2102 / CP210x*
+   (`/dev/cu.usbserial-*` on macOS, a COM port on Windows).
 2. On the Pi (headless is fine), with the pendulum zeroed:
    ```
-   python3 apriltag_detect.py --top-id <T> --bottom-id <B> --k <K> --serial /dev/ttyUSB0 --headless
+   python3 apriltag_detect.py --top-id <T> --bottom-id <B> --k <K> --serial /dev/ttyAMA0 --serial-uncertainty --headless
    ```
-   (The port name is `/dev/ttyUSB0` for a USB-to-USB cable, `/dev/ttyAMA0` for a USB-to-TTL
-   cable wired to GPIO pins 6/8/10 — check with `ls /dev/tty*`.)
 3. In the logger pick that port for your device and press **Connect**. The Pi's speed appears as
    the student trace; log it the same way as calibration.
 
 ## Troubleshooting
 - `fit_wind.py` says *overlap by less than 0.3 s* — the Pi's clock wasn't synced (step 1), or the
   pendulum CSV was written with `--video` (no `epoch`).
-- Logger shows **NO DATA** for the student — check the Pi prints the `streaming ...` line, the port
-  name matches (`/dev/ttyUSB0` vs `/dev/ttyAMA0`), and the adapter's RX is on the Pi's TX (swap
-  TX/RX if needed).
+- Logger shows **NO DATA** for the student — check the Pi prints the `streaming ...` line, you used
+  `/dev/ttyAMA0`, and the white wire is on pin 8, black on pin 6.
 - Logger counts `bad lines` or shows the uncertainty as the speed — the logger is older than 1.1.0
   (upgrade it), or the wrong port is selected.
