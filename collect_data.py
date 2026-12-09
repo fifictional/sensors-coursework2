@@ -4,7 +4,7 @@ collect_data.py - run the WHOLE rig at once and record the raw data for calibrat
 
 One camera sees both sensors:
   * the pendulum: two AprilTags (top = pivot, bottom = bob) -> pendulum angle
-  * the ball in the tube (fed by the hose): yellow ball -> height above its rest position
+  * the ball in the tube (fed by the hose): coloured ball (--ball-colour, default green) -> height above its rest position
 
 Every camera frame is written to a CSV with the RAW measurements (angle, tag positions,
 ball position/height) and the Pi's wall-clock time ('epoch'), so whoever calibrates can fit
@@ -56,6 +56,15 @@ import tag_ball_detect as tb
 import wind_model
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+
+# Ball colour presets, HSV in OpenCV units (H 0-179, S 0-255, V 0-255), as in ball_detect.py
+BALL_COLOURS = {
+    "green":  [((40, 70, 50), (85, 255, 255))],
+    "yellow": [((22, 100, 100), (35, 255, 255))],
+    "orange": [((10, 120, 100), (25, 255, 255))],
+    "red":    [((0, 120, 70), (10, 255, 255)), ((170, 120, 70), (179, 255, 255))],
+    "blue":   [((95, 120, 50), (130, 255, 255))],
+}
 
 HEADER = [
     "t", "epoch", "angle_deg", "angle_src", "raw_line_deg",
@@ -130,6 +139,8 @@ def main():
     ap.add_argument("--gain", type=float, default=4.0, help="analogue gain with --exposure-us")
     ap.add_argument("--no-lock", action="store_true",
                     help="don't freeze exposure/white balance after start-up")
+    ap.add_argument("--ball-colour", default="green", choices=BALL_COLOURS.keys())
+    ap.add_argument("--hsv", help="custom ball range 'hlo,slo,vlo,hhi,shi,vhi' (overrides --ball-colour)")
     ap.add_argument("--min-radius", type=float, default=8, help="smallest ball radius, px")
     ap.add_argument("--min-circularity", type=float, default=0.6)
     ap.add_argument("--zero-s", type=float, default=3.0, help="fan-OFF zeroing time at start, s")
@@ -143,6 +154,12 @@ def main():
     ap.add_argument("--stream", type=int, help="serve the annotated view as MJPEG on this port")
     args = ap.parse_args()
 
+    if args.hsv:
+        v = [int(x) for x in args.hsv.split(",")]
+        tb.YELLOW_RANGES = [(tuple(v[:3]), tuple(v[3:]))]
+    else:
+        tb.YELLOW_RANGES = BALL_COLOURS[args.ball_colour]
+    print("ball HSV range:", tb.YELLOW_RANGES)
     os.makedirs(args.out_dir, exist_ok=True)
     stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
     base = os.path.join(args.out_dir, f"{args.name}_{stamp}")
