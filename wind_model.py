@@ -44,7 +44,10 @@ CD_PLATE_EDGE = 1.0       # PLACEHOLDER: thin plate edge-on (blunt edge + skin f
 CD_ROD = 1.2              # cylinder in cross-flow, Re ~ 1e3
 
 # K from calibration (v = K * sqrt(tan th)). None = use the physical model above.
-K_CALIBRATED = None
+# 7.40: cal1 run, white tunnel 2026-12-10, angle measured from the rest angle; the sqrt(tan) law
+# held (exponent 0.5 best on both halves of the run), held-out MSE ~0.05 (calibration/analyse_run.py).
+# Needs a run with steady 2-5 m/s steps to confirm the low end.
+K_CALIBRATED = 7.40
 
 
 def mass_moment():
@@ -76,18 +79,32 @@ def wind_speed(theta_deg, k=None):
     k = K_CALIBRATED if k is None else k
     if k is not None:
         return k * math.sqrt(math.tan(th))
+    return physics_speed(theta_deg)
+
+
+def physics_speed(theta_deg):
+    """Wind speed [m/s] from the torque-balance model alone (ignores K_CALIBRATED)."""
+    th = math.radians(abs(theta_deg))
+    if th == 0:
+        return 0.0
     return math.sqrt(2 * G * math.sin(th) * mass_moment() / (RHO_AIR * drag_lever(th)))
+
+
+def active_k(k=None):
+    """The K the speed is computed with: --k if given, else K_CALIBRATED; None = physics model."""
+    return K_CALIBRATED if k is None else k
 
 
 def small_angle_k():
     """Model's equivalent K (v ~ K sqrt(tan th)) near th = 0, handy for the report."""
-    return wind_speed(1.0) / math.sqrt(math.tan(math.radians(1.0)))
+    return physics_speed(1.0) / math.sqrt(math.tan(math.radians(1.0)))
 
 
 if __name__ == "__main__":
     print(f"mass moment  = {mass_moment() * 1e6:.1f} g*mm")
     print(f"drag lever   = {drag_lever(0) * 1e9:.1f} mm^3 (at 0 deg)")
-    print(f"model K      = {small_angle_k():.2f}  (v ~ K sqrt(tan th) at small angles)\n")
-    print(" angle   wind")
-    for a in (1, 2, 5, 10, 15, 20, 30, 45):
-        print(f" {a:4d}°  {wind_speed(a):5.1f} m/s")
+    print(f"model K      = {small_angle_k():.2f}  (v ~ K sqrt(tan th) at small angles)")
+    print(f"calibrated K = {K_CALIBRATED}\n")
+    print(" angle   model   calibrated")
+    for a in (1, 2, 5, 10, 15, 20, 30, 45, 60, 70):
+        print(f" {a:4d}°  {physics_speed(a):5.1f}   {wind_speed(a):5.1f} m/s")

@@ -13,7 +13,7 @@ depends on the calibration: it records what the sensors see.
 
 At the same time it streams 'speed,uncertainty' to the Wind Tunnel Logger (1.1.0+) at
 200 Hz / 115200 baud on the Pi's GPIO serial port, exactly as the demo requires. The speed
-is the pendulum's (uncalibrated unless you pass --k), so you can check live that the rig
+is the pendulum's (K_CALIBRATED in wind_model.py, or --k), so you can check live that the rig
 reacts, and the logger's <run>_student.csv records the same numbers on the laptop's clock,
 which lets the calibrator line up the Pi's clock with the laptop's.
 
@@ -178,7 +178,7 @@ def main():
                          "also given as %% of the way from the base tag to this tag - independent of where "
                          "the camera is; with --stream-raw this %% is sent instead of pixels")
     ap.add_argument("--base-y", type=float, help="skip auto-zero: ball's resting y, px")
-    ap.add_argument("--k", type=float, help="calibrated K for the streamed speed (default: model)")
+    ap.add_argument("--k", type=float, help="K for the streamed speed (default: K_CALIBRATED in wind_model.py)")
     ap.add_argument("--avg-s", type=float, default=1.0, help="averaging window of the streamed speed")
     ap.add_argument("--protocol", choices=PROTOCOLS.keys(),
                     help="guided fan profile: tells you what to set and when, labels each step")
@@ -255,6 +255,7 @@ def main():
         "ntp_synchronized": run(["timedatectl", "show", "-p", "NTPSynchronized", "--value"]),
         "args": vars(args), "camera_locked": camera, "csv": os.path.basename(csv_path),
         "wind_model_K": round(wind_model.small_angle_k(), 3),
+        "K_used": wind_model.active_k(args.k),
     }
     if meta["ntp_synchronized"] not in (None, "yes"):
         print("WARNING: the Pi's clock is not NTP-synchronised - run  sudo timedatectl set-ntp true")
@@ -404,7 +405,7 @@ def main():
                 if L2 > 1:
                     ball_pct = 100.0 * float(np.subtract(ball[:2], ref["centre"]) @ ax) / L2
 
-            # -------- streamed speed (pendulum only; uncalibrated unless --k)
+            # -------- streamed speed (pendulum only; K_CALIBRATED unless --k)
             if angle is not None and zeroing_until is None:
                 history.append((t, angle))
             while history and history[0][0] < t - args.avg_s:

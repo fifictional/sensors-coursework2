@@ -29,7 +29,7 @@ Pendulum angle:
   printed so you can pass it next time with --zero-angle.
 
 Wind speed: the angle is averaged over --avg-s seconds (the pendulum oscillates around its
-steady angle) and converted with wind_model.py. Use --k K once you have calibrated.
+steady angle) and converted with wind_model.py. K_CALIBRATED in wind_model.py is used unless --k K is given.
 
 In the preview window:  z -> zero (pendulum at rest),  s -> snapshot,  q -> quit
 
@@ -224,9 +224,12 @@ def main():
     zero = {"line": args.zero_angle, "rot": {}}  # rest-position offsets
     peak = {"min": None, "max": None}            # swing extremes since last zero
     history = collections.deque()                # (t, angle) for the rolling average
-    if args.k is None:
+    if wind_model.active_k(args.k) is None:
         print(f"wind model: v ~ {wind_model.small_angle_k():.2f}*sqrt(tan(angle)) m/s "
               "(physical model, placeholders in wind_model.py)")
+    else:
+        print(f"wind: v = {wind_model.active_k(args.k):.3f}*sqrt(tan(angle)) m/s "
+              f"({'--k' if args.k is not None else 'K_CALIBRATED in wind_model.py'})")
     t_prev_wall = time.time()
     try:
         while True:
@@ -352,7 +355,7 @@ def main():
                 cv2.putText(view, wtxt, (15, y0 + wh + 10), cv2.FONT_HERSHEY_SIMPLEX, 1.6,
                             (80, 255, 80), 4)
                 cv2.putText(view, f"avg angle {angle_avg:+.2f} deg over {args.avg_s:g}s"
-                            + ("" if args.k else "  (uncalibrated model)"),
+                            + ("" if wind_model.active_k(args.k) else "  (uncalibrated model)"),
                             (15, y0 + wh + 55), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (80, 255, 80), 2)
             cv2.putText(view, msg, (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 255, 255), 2)
             missing = [f"{n} id {i}" for n, i in (("top", args.top_id), ("bottom", args.bottom_id))
