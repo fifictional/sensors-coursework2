@@ -1,0 +1,61 @@
+{
+  "script": "collect_data.py",
+  "started": "2026-12-10T12:21:12.759000+00:00",
+  "host": "raspberrypi",
+  "git": "303cc7f",
+  "ntp_synchronized": "yes",
+  "args": {
+    "name": "cal1",
+    "out_dir": "/home/comp0219/sensors-coursework2/runs",
+    "family": "36h11",
+    "top_id": 4,
+    "bottom_id": 3,
+    "tag_size_mm": 30.0,
+    "video": null,
+    "width": 640,
+    "height": 480,
+    "exposure_us": 4000,
+    "gain": 8.0,
+    "no_lock": false,
+    "ball_colour": "green",
+    "hsv": null,
+    "min_radius": 8,
+    "min_circularity": 0.6,
+    "zero_s": 3.0,
+    "zero_angle": null,
+    "base_id": 5,
+    "base_y": null,
+    "k": null,
+    "avg_s": 1.0,
+    "protocol": null,
+    "stream_raw": true,
+    "serial": "/dev/ttyUSB0",
+    "serial_baud": 115200,
+    "headless": false,
+    "stream": 8000
+  },
+  "camera_locked": {
+    "AeEnable": false,
+    "AwbEnable": false,
+    "ExposureTime": 3998,
+    "AnalogueGain": 8.0,
+    "ColourGains": [
+      2.5580716133117676,
+      1.9098166227340698
+    ]
+  },
+  "csv": "cal1_20261210_122110.csv",
+  "wind_model_K": 18.236,
+  "zero_line_deg": 0.0,
+  "base_y_px": null,
+  "summary": {
+    "ended": "2026-12-10T12:23:41.978003+00:00",
+    "frames": 9017,
+    "duration_s": 148.66,
+    "fps": 60.6,
+    "max_frame_gap_s": 0.541,
+    "line_seen_pct": 97.4,
+    "ball_seen_pct": 14.4,
+    "serial_lines_sent": 29756
+  }
+}
