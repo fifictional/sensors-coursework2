@@ -88,7 +88,7 @@ HEADER = [
     "top_id", "top_x", "top_y", "top_rot_deg", "top_px",
     "bot_id", "bot_x", "bot_y", "bot_rot_deg", "bot_px",
     "ball_x", "ball_y", "ball_r", "ball_height_px", "ball_height_mm",
-    "sent_1", "sent_2", "note",
+    "sent_1", "sent_2", "base_tag_x", "base_tag_y", "base_tag_px", "note",
 ]
 
 
@@ -162,6 +162,9 @@ def main():
     ap.add_argument("--min-circularity", type=float, default=0.6)
     ap.add_argument("--zero-s", type=float, default=3.0, help="fan-OFF zeroing time at start, s")
     ap.add_argument("--zero-angle", type=float, help="skip auto-zero: pendulum line angle at rest")
+    ap.add_argument("--base-id", type=int,
+                    help="ID of a fixed AprilTag next to the bottom of the tube: ball height is measured "
+                         "from it (survives camera bumps, ball hidden at rest) and it sets the px->mm scale")
     ap.add_argument("--base-y", type=float, help="skip auto-zero: ball's resting y, px")
     ap.add_argument("--k", type=float, help="calibrated K for the streamed speed (default: model)")
     ap.add_argument("--avg-s", type=float, default=1.0, help="averaging window of the streamed speed")
@@ -249,6 +252,7 @@ def main():
 
     zero_line = args.zero_angle if args.zero_angle is not None else 0.0
     base_y = args.base_y
+    last_btag = None
     zeroing_until = None if (args.zero_angle is not None and args.base_y is not None) else 0.0
     zero_buf = {"line": [], "ball": []}
     zero_rot = {}
@@ -290,7 +294,8 @@ def main():
             if args.top_id is not None or args.bottom_id is not None:
                 top, bot = tags.get(args.top_id), tags.get(args.bottom_id)
             else:
-                by_y = sorted(tags.values(), key=lambda g: g["centre"][1])
+                by_y = sorted((g for g in tags.values() if g["id"] != args.base_id),
+                              key=lambda g: g["centre"][1])
                 top = by_y[0] if len(by_y) >= 2 else None
                 bot = by_y[-1] if len(by_y) >= 2 else (by_y[0] if by_y else None)
 
@@ -318,7 +323,7 @@ def main():
                           f"ball base y {base_y} ({len(zero_buf['ball'])} frames)")
                     if not zero_buf["line"]:
                         print("  WARNING: no pendulum line seen while zeroing - check tag IDs/view")
-                    if not zero_buf["ball"] and args.base_y is None:
+                    if not zero_buf["ball"] and args.base_y is None and args.base_id is None:
                         base_y = float(frame.shape[0])      # fallback: bottom edge of the image
                         meta["base_y_px"] = base_y
                         print(f"  WARNING: no ball seen while zeroing - heights are now measured from the "
@@ -341,9 +346,16 @@ def main():
                 angle, src_name = None, ""
 
             # -------- ball height (px above rest; mm via the tag's size as a ruler)
-            scale_tag = top or bot
+            btag = tags.get(args.base_id) if args.base_id is not None else None
+            if btag:
+                last_btag = btag
+            ref = btag or last_btag          # base tag (last seen position if hidden this frame)
+            scale_tag = ref or top or bot
             px_per_mm = scale_tag["px"] / args.tag_size_mm if scale_tag else None
-            height_px = base_y - ball[1] if (ball and base_y is not None) else None
+            if ref:
+                height_px = ref["centre"][1] - ball[1] if ball else None
+            else:
+                height_px = base_y - ball[1] if (ball and base_y is not None) else None
             height_mm = height_px / px_per_mm if (height_px is not None and px_per_mm) else None
 
             # -------- streamed speed (pendulum only; uncalibrated unless --k)
@@ -359,7 +371,7 @@ def main():
             if args.stream_raw:     # calibration: raw angle + ball height (last valid values)
                 old_a, old_h = latest[0]
                 latest[0] = (angle if angle is not None else old_a,
-                             max(height_px, 0.0) if height_px is not None else old_h)
+                             (height_px if ref else max(height_px, 0.0)) if height_px is not None else old_h)
             speed, unc = latest[0]
 
             # -------- guided protocol
@@ -406,8 +418,10 @@ def main():
                 row += ([g["id"], f(g["centre"][0], 2), f(g["centre"][1], 2), f(g["rot"]), f(g["px"], 2)]
                         if g else [""] * 5)
             row += ([ball[0], ball[1], ball[2]] if ball else ["", "", ""])
-            row += [f(height_px, 1), f(height_mm, 2), f(speed), f(unc),
-                    "zeroing" if zeroing_until is not None else note]
+            row += [f(height_px, 1), f(height_mm, 2), f(speed), f(unc)]
+            row += ([f(btag["centre"][0], 2), f(btag["centre"][1], 2), f(btag["px"], 2)]
+                    if btag else ["", "", ""])
+            row += ["zeroing" if zeroing_until is not None else note]
             log.writerow(row)
 
             now = time.monotonic()
