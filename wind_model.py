@@ -49,6 +49,25 @@ CD_ROD = 1.2              # cylinder in cross-flow, Re ~ 1e3
 # Needs a run with steady 2-5 m/s steps to confirm the low end.
 K_CALIBRATED = 7.40
 
+# Streamed uncertainty = predicted sd of (our speed - tunnel reference), fitted on cal1
+# (calibration/fit_uncertainty.py, Gaussian max likelihood, checked on held-out halves):
+#   sigma^2 = UNC_FLOOR^2 + vdas_quant(v)^2 + (UNC_WINDOW_GAIN * window_sd)^2
+# floor = steady calibration/bias error; vdas_quant = the reference's 1 Pa resolution as m/s;
+# window_sd = spread of the speeds in the averaging window (flutter, steps and ramps).
+UNC_FLOOR = 0.17          # m/s
+UNC_WINDOW_GAIN = 0.75
+RHO_REF = 1.20            # kg/m^3, for the reference's Pa -> m/s step
+
+
+def vdas_quant_sd(v):
+    """sd [m/s] of the tunnel reference's whole-Pa rounding at speed v (uniform, step/sqrt(12))."""
+    return 1.0 / (RHO_REF * max(v, 1.5) * math.sqrt(12))
+
+
+def speed_uncertainty(v, window_sd):
+    """Predicted standard deviation [m/s] of the streamed speed's error vs the reference."""
+    return math.sqrt(UNC_FLOOR ** 2 + vdas_quant_sd(v) ** 2 + (UNC_WINDOW_GAIN * window_sd) ** 2)
+
 
 def mass_moment():
     """sum(m_i * r_i) about the pivot [kg*m] - gravity's lever."""

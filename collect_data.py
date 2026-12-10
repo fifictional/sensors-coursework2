@@ -256,6 +256,8 @@ def main():
         "args": vars(args), "camera_locked": camera, "csv": os.path.basename(csv_path),
         "wind_model_K": round(wind_model.small_angle_k(), 3),
         "K_used": wind_model.active_k(args.k),
+        "uncertainty_model": {"floor": wind_model.UNC_FLOOR, "window_gain": wind_model.UNC_WINDOW_GAIN,
+                              "vdas_quant": "1 Pa"},
     }
     if meta["ntp_synchronized"] not in (None, "yes"):
         print("WARNING: the Pi's clock is not NTP-synchronised - run  sudo timedatectl set-ntp true")
@@ -414,7 +416,8 @@ def main():
                 speeds = [w for w in (wind_model.wind_speed(a, args.k) for _, a in history) if w is not None]
                 avg = wind_model.wind_speed(sum(a for _, a in history) / len(history), args.k)
                 if avg is not None:
-                    latest[0] = (avg, float(np.std(speeds, ddof=1)) if len(speeds) >= 2 else 0.0)
+                    wsd = float(np.std(speeds, ddof=1)) if len(speeds) >= 2 else 0.0
+                    latest[0] = (avg, wind_model.speed_uncertainty(avg, wsd))
             if args.stream_raw:     # calibration: raw angle + ball height (last valid values)
                 old_a, old_h = latest[0]
                 if args.tube_top_id is not None:

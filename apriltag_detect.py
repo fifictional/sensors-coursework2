@@ -272,9 +272,11 @@ def main():
             angle_avg = sum(a for _, a in history) / len(history) if history else None
             wind = wind_model.wind_speed(angle_avg, args.k) if angle_avg is not None else None
 
-            # uncertainty = sample std of the instantaneous wind over the same window
+            # uncertainty = predicted error sd (wind_model.speed_uncertainty) from the spread of the
+            # instantaneous wind over the same window
             wind_hist = [w for w in (wind_model.wind_speed(a, args.k) for _, a in history) if w is not None]
-            uncertainty = float(np.std(wind_hist, ddof=1)) if len(wind_hist) >= 2 else 0.0
+            wsd = float(np.std(wind_hist, ddof=1)) if len(wind_hist) >= 2 else 0.0
+            uncertainty = wind_model.speed_uncertainty(wind, wsd) if wind is not None else 0.0
             if wind is not None:
                 latest[0] = (wind, uncertainty)
 
