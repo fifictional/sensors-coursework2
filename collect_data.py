@@ -319,7 +319,10 @@ def main():
                     if not zero_buf["line"]:
                         print("  WARNING: no pendulum line seen while zeroing - check tag IDs/view")
                     if not zero_buf["ball"] and args.base_y is None:
-                        print("  WARNING: no ball seen while zeroing - check lighting / --min-radius")
+                        base_y = float(frame.shape[0])      # fallback: bottom edge of the image
+                        meta["base_y_px"] = base_y
+                        print(f"  WARNING: no ball seen while zeroing - heights are now measured from the "
+                              f"BOTTOM OF THE IMAGE (y={base_y:.0f}); ball_y is logged raw either way")
                     zeroing_until, zero_buf = None, {"line": [], "ball": []}
                     history.clear()
                     if proto and proto_t0 is None:
