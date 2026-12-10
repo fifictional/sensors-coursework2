@@ -88,7 +88,8 @@ HEADER = [
     "top_id", "top_x", "top_y", "top_rot_deg", "top_px",
     "bot_id", "bot_x", "bot_y", "bot_rot_deg", "bot_px",
     "ball_x", "ball_y", "ball_r", "ball_height_px", "ball_height_mm",
-    "sent_1", "sent_2", "base_tag_x", "base_tag_y", "base_tag_px", "note",
+    "sent_1", "sent_2", "base_tag_x", "base_tag_y", "base_tag_px",
+    "tube_top_x", "tube_top_y", "tube_top_px", "ball_pct", "note",
 ]
 
 
@@ -165,6 +166,10 @@ def main():
     ap.add_argument("--base-id", type=int,
                     help="ID of a fixed AprilTag next to the bottom of the tube: ball height is measured "
                          "from it (survives camera bumps, ball hidden at rest) and it sets the px->mm scale")
+    ap.add_argument("--tube-top-id", type=int,
+                    help="ID of a fixed AprilTag at the TOP of the tube (with --base-id): ball position is "
+                         "also given as %% of the way from the base tag to this tag - independent of where "
+                         "the camera is; with --stream-raw this %% is sent instead of pixels")
     ap.add_argument("--base-y", type=float, help="skip auto-zero: ball's resting y, px")
     ap.add_argument("--k", type=float, help="calibrated K for the streamed speed (default: model)")
     ap.add_argument("--avg-s", type=float, default=1.0, help="averaging window of the streamed speed")
@@ -221,7 +226,8 @@ def main():
                 time.sleep(max(0.0, start + n / 200.0 - time.monotonic()))
 
         threading.Thread(target=sender, daemon=True).start()
-        fmt = "angle_deg,ball_height_px (RAW - calibration only)" if args.stream_raw else "speed,uncertainty"
+        fmt = (f"angle_deg,{'ball_pct' if args.tube_top_id is not None else 'ball_height_px'} "
+               "(RAW - calibration only)") if args.stream_raw else "speed,uncertainty"
         print(f"streaming '{fmt}' to {args.serial} @ {args.serial_baud} baud, 200 Hz")
 
     # ---- terminal commands (works over SSH)
@@ -252,7 +258,7 @@ def main():
 
     zero_line = args.zero_angle if args.zero_angle is not None else 0.0
     base_y = args.base_y
-    last_btag = None
+    last_btag = last_ttag = None
     zeroing_until = None if (args.zero_angle is not None and args.base_y is not None) else 0.0
     zero_buf = {"line": [], "ball": []}
     zero_rot = {}
@@ -294,7 +300,7 @@ def main():
             if args.top_id is not None or args.bottom_id is not None:
                 top, bot = tags.get(args.top_id), tags.get(args.bottom_id)
             else:
-                by_y = sorted((g for g in tags.values() if g["id"] != args.base_id),
+                by_y = sorted((g for g in tags.values() if g["id"] not in (args.base_id, args.tube_top_id)),
                               key=lambda g: g["centre"][1])
                 top = by_y[0] if len(by_y) >= 2 else None
                 bot = by_y[-1] if len(by_y) >= 2 else (by_y[0] if by_y else None)
@@ -357,6 +363,16 @@ def main():
             else:
                 height_px = base_y - ball[1] if (ball and base_y is not None) else None
             height_mm = height_px / px_per_mm if (height_px is not None and px_per_mm) else None
+            ttag = tags.get(args.tube_top_id) if args.tube_top_id is not None else None
+            if ttag:
+                last_ttag = ttag
+            tref = ttag or last_ttag
+            ball_pct = None
+            if ball and ref and tref:        # project onto the base->top axis: immune to camera tilt/distance
+                ax = np.subtract(tref["centre"], ref["centre"])
+                L2 = float(ax @ ax)
+                if L2 > 1:
+                    ball_pct = 100.0 * float(np.subtract(ball[:2], ref["centre"]) @ ax) / L2
 
             # -------- streamed speed (pendulum only; uncalibrated unless --k)
             if angle is not None and zeroing_until is None:
@@ -370,8 +386,12 @@ def main():
                     latest[0] = (avg, float(np.std(speeds, ddof=1)) if len(speeds) >= 2 else 0.0)
             if args.stream_raw:     # calibration: raw angle + ball height (last valid values)
                 old_a, old_h = latest[0]
-                latest[0] = (angle if angle is not None else old_a,
-                             (height_px if ref else max(height_px, 0.0)) if height_px is not None else old_h)
+                if args.tube_top_id is not None:
+                    h = ball_pct
+                else:
+                    h = (height_px if ref else max(height_px, 0.0)) if height_px is not None else None
+                # logger 1.1.0 reads the 2nd number as an uncertainty and needs it >= 0 (CSV keeps the true value)
+                latest[0] = (angle if angle is not None else old_a, max(h, 0.0) if h is not None else old_h)
             speed, unc = latest[0]
 
             # -------- guided protocol
@@ -421,6 +441,9 @@ def main():
             row += [f(height_px, 1), f(height_mm, 2), f(speed), f(unc)]
             row += ([f(btag["centre"][0], 2), f(btag["centre"][1], 2), f(btag["px"], 2)]
                     if btag else ["", "", ""])
+            row += ([f(ttag["centre"][0], 2), f(ttag["centre"][1], 2), f(ttag["px"], 2)]
+                    if ttag else ["", "", ""])
+            row += [f(ball_pct, 2)]
             row += ["zeroing" if zeroing_until is not None else note]
             log.writerow(row)
 
@@ -434,6 +457,8 @@ def main():
             ang_s = f"{angle:+.2f}deg({src_name})" if angle is not None else "--"
             h_s = (f"{height_px:+.0f}px" + (f"/{height_mm:+.1f}mm" if height_mm is not None else "")
                    if height_px is not None else ("ball" if ball else "--"))
+            if ball_pct is not None:
+                h_s += f"/{ball_pct:.1f}%"
             msg = (f"t={t:6.1f}s angle={ang_s} ball={h_s} sent={speed:.2f}±{unc:.2f} "
                    f"fps={fps:.0f}" + (" ZEROING" if zeroing_until is not None else f" [{note}{step_s}]"))
             if args.headless and now - last_print > 1.0:
