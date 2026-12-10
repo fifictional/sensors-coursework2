@@ -24,8 +24,10 @@ Usage (on the Pi, over SSH, fan OFF when it starts):
     --stream 8000      watch the annotated camera view at http://<pi>:8000/ (to aim the camera)
     --video clip.mp4   process a recorded video instead (laptop test; no epoch, no camera lock)
 
-For the first --zero-s seconds (default 3) the fan must be OFF: the script takes the median
-pendulum line angle and the ball's resting y as the zero / base. Raw values are logged too,
+At the start the fan must be OFF: the script takes the median pendulum line angle and the
+ball's resting y as the zero / base. It needs --zero-s seconds (default 3) in which BOTH pendulum
+tags are seen (>= ZERO_MIN_FRAMES frames over >= 1 s) and the angle is still (sd <= --zero-max-sd); until
+then it keeps zeroing and says why (tag not seen / pendulum moving). Raw values are logged too,
 so this can be redone offline.
 
 Calibration runs (recommended):
@@ -63,6 +65,9 @@ import numpy as np
 import apriltag_detect as ad
 import tag_ball_detect as tb
 import wind_model
+
+ZERO_MIN_FRAMES = 20        # pendulum frames (both tags seen) needed in the zeroing window...
+ZERO_MIN_SPAN_S = 1.0       # ...spread over at least this long
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
@@ -163,6 +168,8 @@ def main():
     ap.add_argument("--min-circularity", type=float, default=0.6)
     ap.add_argument("--zero-s", type=float, default=3.0, help="fan-OFF zeroing time at start, s")
     ap.add_argument("--zero-angle", type=float, help="skip auto-zero: pendulum line angle at rest")
+    ap.add_argument("--zero-max-sd", type=float, default=0.1,
+                    help="zeroing waits until the rest angle's sd over --zero-s is below this, deg")
     ap.add_argument("--base-id", type=int,
                     help="ID of a fixed AprilTag next to the bottom of the tube: ball height is measured "
                          "from it (survives camera bumps, ball hidden at rest) and it sets the px->mm scale")
@@ -262,6 +269,7 @@ def main():
     zeroing_until = None if (args.zero_angle is not None and args.base_y is not None) else 0.0
     zero_buf = {"line": [], "ball": []}
     zero_rot = {}
+    zero_t0 = zero_warn_t = 0.0     # when the current zeroing started / next 'still zeroing' message
     note = ""
     typed = None                    # a note typed during the current protocol step
     proto = PROTOCOLS.get(args.protocol) if args.protocol else None
@@ -281,7 +289,7 @@ def main():
             if frame is None:
                 break
             if zeroing_until == 0.0:
-                zeroing_until = t + args.zero_s
+                zeroing_until, zero_t0 = t + args.zero_s, t
             n_frames += 1
             if t_last is not None:
                 max_gap = max(max_gap, t - t_last)
@@ -314,21 +322,43 @@ def main():
             # -------- zeroing (fan off)
             if zeroing_until is not None:
                 if raw_line is not None:
-                    zero_buf["line"].append(raw_line)
+                    zero_buf["line"].append((t, raw_line))
                 if ball is not None:
                     zero_buf["ball"].append(ball[1])
                 for g in tags.values():
                     zero_rot[g["id"]] = g["rot"]
-                if t >= zeroing_until:
-                    if zero_buf["line"] and args.zero_angle is None:
-                        zero_line = statistics.median(zero_buf["line"])
+                # the pendulum zero uses only the last --zero-s seconds, and waits until they are good
+                zero_buf["line"] = [(tz, a) for tz, a in zero_buf["line"] if tz >= t - args.zero_s]
+                line_vals = [a for _, a in zero_buf["line"]]
+                line_sd = float(np.std(line_vals)) if len(line_vals) >= 2 else float("nan")
+                line_span = zero_buf["line"][-1][0] - zero_buf["line"][0][0] if line_vals else 0.0
+                line_ok = args.zero_angle is not None or (
+                    len(line_vals) >= ZERO_MIN_FRAMES and line_span >= min(ZERO_MIN_SPAN_S, args.zero_s)
+                    and line_sd <= args.zero_max_sd)
+                if t >= zeroing_until and not line_ok:
+                    if t >= zero_warn_t:
+                        zero_warn_t = t + 2.0
+                        why = [f"{name} tag (id {tid}) NOT SEEN" for name, tid, g in
+                               (("top", args.top_id, top), ("bottom", args.bottom_id, bot)) if g is None]
+                        if not why and (len(line_vals) < ZERO_MIN_FRAMES
+                                        or line_span < min(ZERO_MIN_SPAN_S, args.zero_s)):
+                            why = [f"both tags seen in only {len(line_vals)} frames / {line_span:.1f} s of "
+                                   f"the last {args.zero_s:g} s (need {ZERO_MIN_FRAMES} over "
+                                   f"{min(ZERO_MIN_SPAN_S, args.zero_s):g} s)"]
+                        if not why:
+                            why = [f"pendulum MOVING: sd {line_sd:.3f} deg > {args.zero_max_sd:g}"]
+                        print(f"  still zeroing ({t - zero_t0:.0f} s): " + "; ".join(why)
+                              + " - fan OFF, pendulum still, both tags in view")
+                if t >= zeroing_until and line_ok:
+                    if line_vals and args.zero_angle is None:
+                        zero_line = statistics.median(line_vals)
                     if zero_buf["ball"] and args.base_y is None:
                         base_y = float(statistics.median(zero_buf["ball"]))
                     meta["zero_line_deg"], meta["base_y_px"] = zero_line, base_y
-                    print(f"zeroed: line {zero_line:+.3f} deg ({len(zero_buf['line'])} frames), "
+                    meta["zero_frames"], meta["zero_sd_deg"] = len(line_vals), round(line_sd, 4)
+                    print(f"zeroed: rest angle {zero_line:+.3f} deg ({len(line_vals)} frames, "
+                          f"sd {line_sd:.3f} deg, took {t - zero_t0:.1f} s), "
                           f"ball base y {base_y} ({len(zero_buf['ball'])} frames)")
-                    if not zero_buf["line"]:
-                        print("  WARNING: no pendulum line seen while zeroing - check tag IDs/view")
                     if not zero_buf["ball"] and args.base_y is None and args.base_id is None:
                         base_y = float(frame.shape[0])      # fallback: bottom edge of the image
                         meta["base_y_px"] = base_y
@@ -419,7 +449,7 @@ def main():
                 if cmd == "q":
                     raise KeyboardInterrupt
                 if cmd == "z":
-                    zeroing_until = t + args.zero_s
+                    zeroing_until, zero_t0 = t + args.zero_s, t
                     zero_buf = {"line": [], "ball": []}
                     print(f"re-zeroing for {args.zero_s:g} s - fan OFF")
                 elif cmd and proto_t0 is not None and not proto_done:
