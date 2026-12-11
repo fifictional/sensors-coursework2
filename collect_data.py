@@ -378,6 +378,44 @@ def main():
     proto = PROTOCOLS.get(args.protocol) if args.protocol else None
     proto_t0, proto_step, proto_done = None, -1, False
     guided_zero = False             # the post-zero instructions are printed once
+    # step-by-step guide in the terminal: zero -> offset -> logger -> run (the rig streams and logs
+    # throughout; the guide only decides which ONE instruction is shown)
+    step = "zero" if zeroing_until is not None else "offset"
+
+    def set_vdas(val, t):
+        nonlocal vdas_off
+        val = val.strip()
+        try:
+            new = None if val.lower() in ("", "none", "skip") else float(val)
+        except ValueError:
+            return False
+        vdas_off = new
+        meta["vdas_correction"]["set"].append([round(t, 2), vdas_off])
+        if vdas_off is None:
+            print("no offset correction", flush=True)
+        else:
+            print(f"offset {vdas_off:g} set: fan-off now reads {wind_model.vdas_rest_speed(vdas_off, args.vdas_rho):.2f} m/s, "
+                  f"2 m/s -> {wind_model.vdas_adjust(2.0, vdas_off, rho=args.vdas_rho):.2f}", flush=True)
+        return True
+
+    def show_step(name):
+        if name == "offset":
+            guide("STEP 2 of 4 - TUNNEL OFFSET", [
+                "Read the TUNNEL OFFSET in the logger (it zeroes with the fan off).",
+                "Type the number + Enter, e.g.  3.62     (or  skip  + Enter)"])
+        elif name == "logger":
+            guide("STEP 3 of 4 - LOGGER", [
+                "In the logger: Connect COM17, then press START LOGGING.",
+                "Then press Enter here."])
+        elif name == "run":
+            lines = ["Logging. Run your fan speeds now.",
+                     "When finished: fan OFF, wait ~20 s, logger STOP & SAVE,",
+                     "then press q in the window (or type q + Enter)."]
+            if proto:
+                total = sum(d for _, d in proto)
+                lines[0] = (f"Type  go  + Enter to start protocol '{args.protocol}' "
+                            f"({total // 60:.0f} min {total % 60:.0f} s), then follow its steps.")
+            guide("STEP 4 of 4 - RUN", lines)
     history = []                    # (t, angle) for the streamed speed
     vdas_off = args.vdas_offset     # logger's tunnel offset this session (None = no correction)
     speed_unc = None                # streamed speed before the offset correction
@@ -390,9 +428,11 @@ def main():
     print(f"run: {os.path.basename(base)}" + ("  (+ video)" if recorder else "")
           + ("" if ser else "  - NO SERIAL (--serial not given)"))
     if zeroing_until is not None:
-        guide("1. ZEROING - fan OFF, pendulum still", [
-            "Logger: ground truth 'Wind tunnel', let it zero, NOTE THE TUNNEL OFFSET.",
-        ])
+        guide("STEP 1 of 4 - ZERO (automatic)", [
+            "Fan OFF, pendulum hanging still, hands off. Wait here.",
+            "Meanwhile in the logger: ground truth 'Wind tunnel', enter pressure/temperature/team."])
+    else:
+        show_step(step)
     try:
         while True:
             t, frame, epoch = src.read()
@@ -474,16 +514,11 @@ def main():
                     history.clear()
                     if not guided_zero:
                         guided_zero = True
-                        steps = [f"rest angle {zero_line:+.2f} deg, sd {line_sd:.3f}. sent= should be ~0 (else z).",
-                                 "2. type  vdas <tunnel offset>  + Enter   e.g.  vdas 3.62",
-                                 "3. Logger: Connect COM17, START LOGGING."]
-                        if proto:
-                            total = sum(d for _, d in proto)
-                            steps += [f"4. type  go  + Enter to start protocol '{args.protocol}' "
-                                      f"({total // 60:.0f} min {total % 60:.0f} s)."]
-                        else:
-                            steps += ["4. Run your speeds. End: fan OFF ~20 s, logger STOP & SAVE, then q."]
-                        guide("ZEROED", steps)
+                        print(f"zeroed OK (rest angle {zero_line:+.2f} deg). Window sent= should be ~0; "
+                              f"if not, type z + Enter.", flush=True)
+                        if step == "zero":
+                            step = "offset" if vdas_off is None else "logger"
+                            show_step(step)
                     else:
                         print(f"re-zeroed: rest angle {zero_line:+.2f} deg", flush=True)
 
@@ -573,20 +608,28 @@ def main():
                 cmd = commands.pop(0)
                 if cmd == "q":
                     raise KeyboardInterrupt
-                if cmd.lower().startswith("vdas"):
-                    val = cmd[4:].strip()
-                    try:
-                        vdas_off = None if val.lower() in ("", "none") else float(val)
-                    except ValueError:
-                        print(f"didn't understand '{cmd}': type e.g.  vdas 3.62  or  vdas none")
+                if step == "zero" and cmd and cmd != "z" and not cmd.lower().startswith("vdas"):
+                    print("still zeroing - wait for step 2", flush=True)
+                    continue
+                if step == "offset" and cmd != "z" and not cmd.lower().startswith("vdas"):
+                    if not cmd or not set_vdas(cmd, t):
+                        print("type just the number, e.g.  3.62   (or  skip)", flush=True)
                         continue
-                    meta["vdas_correction"]["set"].append([round(t, 2), vdas_off])
-                    if vdas_off is None:
-                        print("vdas correction OFF")
-                    else:
-                        print(f"vdas {vdas_off:g} OK: rest now {wind_model.vdas_rest_speed(vdas_off, args.vdas_rho):.2f}"
-                              f" m/s, 2 m/s -> {wind_model.vdas_adjust(2.0, vdas_off, rho=args.vdas_rho):.2f}",
-                              flush=True)
+                    step = "logger"
+                    show_step(step)
+                    continue
+                if step == "logger" and cmd != "z" and not cmd.lower().startswith("vdas"):
+                    step = "run"
+                    meta["logger_started_t"] = round(t, 2)
+                    note = note or "logging"
+                    show_step(step)
+                    continue
+                if cmd.lower().startswith("vdas"):     # change the offset any time
+                    if not set_vdas(cmd[4:], t):
+                        print(f"didn't understand '{cmd}': type e.g.  vdas 3.62  or  vdas none", flush=True)
+                    elif step == "offset":
+                        step = "logger"
+                        show_step(step)
                     continue
                 if cmd.lower() == "go" and proto and proto_t0 is None:
                     if zeroing_until is not None:
