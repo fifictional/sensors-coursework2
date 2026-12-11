@@ -76,6 +76,7 @@ import wind_model
 
 ZERO_MIN_FRAMES = 20        # pendulum frames (both tags seen) needed in the zeroing window...
 ZERO_MIN_SPAN_S = 1.0       # ...spread over at least this long
+STATUS_S = 5.0              # headless: status line every 5 s (leaves room to type commands)
 VIEW_HZ = 20                # preview window / MJPEG redraw rate (every frame is still processed + logged)
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -613,7 +614,7 @@ def main():
                 h_s += f"/{ball_pct:.1f}%"
             msg = (f"t={t:6.1f}s angle={ang_s} ball={h_s} sent={speed:.2f}±{unc:.2f} "
                    f"fps={fps:.0f}" + (" ZEROING" if zeroing_until is not None else f" [{note}{step_s}]"))
-            if now - last_print > 1.0:     # status line in the terminal, also when a window is open
+            def status():
                 ok = f" serial={sent_lines[0]}" if ser else ""
                 if lag_ms is not None:
                     ok += f" lag={lag_ms:.0f}ms"
@@ -622,7 +623,12 @@ def main():
                 if recorder is not None:
                     ok += (f" rec={recorder.written} drop={recorder.dropped} q={recorder.q.qsize()}"
                            + (f" REC ERROR: {recorder.error}" if recorder.error else ""))
-                print(msg + f" seen: line {100 * n_line / n_frames:.0f}% ball {100 * n_ball / n_frames:.0f}%{ok}")
+                return f"seen: line {100 * n_line / n_frames:.0f}% ball {100 * n_ball / n_frames:.0f}%{ok}"
+
+            # status line: in the terminal only without a window (every STATUS_S, so typing stays
+            # possible); with a window it is drawn in the window instead
+            if args.headless and now - last_print > STATUS_S:
+                print(msg + " " + status())
                 last_print = now
             if args.headless and not args.stream:
                 continue
@@ -642,6 +648,7 @@ def main():
             if base_y is not None:
                 cv2.line(view, (0, int(base_y)), (view.shape[1], int(base_y)), (0, 255, 0), 1)
             cv2.putText(view, msg, (8, 22), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 255), 2)
+            cv2.putText(view, status(), (8, 44), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 255), 2)
             if args.stream:
                 ok, jpg = cv2.imencode(".jpg", view, [cv2.IMWRITE_JPEG_QUALITY, 70])
                 if ok:
