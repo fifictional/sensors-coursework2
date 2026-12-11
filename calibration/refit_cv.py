@@ -11,6 +11,12 @@ Filters on the zeroed pendulum angle (per camera frame):
   mean W      rolling mean over the last W s (the Pi streams mean 1.0)
   ema TAU     exponential smoothing, time constant TAU s
   lead T      1 s mean + T * (its slope over the last 0.5 s): undoes part of the averaging lag
+  kfcv Q      Kalman, constant-velocity state [angle, rate], process/measurement noise ratio Q
+  kfp W,Z,Q   Kalman with the pendulum's own dynamics: angle'' = -W^2 (angle - eq) - 2 Z W angle',
+              eq = the wind-driven equilibrium angle (random walk, noise Q); the filter outputs eq
+  (Kalman filters run in steady state at the run's median frame interval, as linear IIR filters)
+Stage 3 compares filter FAMILIES fairly: each family's setting + delay are chosen inside every
+training fold (nested), so no family gets credit for being tuned on its test data.
 Models (t = tan|angle|, x = sqrt t):
   K         v = K x                                    current Pi model
   K,n       v = K t^n                                  free exponent
@@ -43,7 +49,10 @@ DELAYS = (0.0, 0.1, 0.2, 0.3)
 BLOCK_S, BUFFER_S, FOLDS = 20.0, 2.0, 5
 FILTERS = ([("mean", w) for w in (0.3, 0.5, 0.7, 1.0, 1.5)]
            + [("ema", tau) for tau in (0.1, 0.2, 0.3, 0.5)]
-           + [("lead", T) for T in (0.1, 0.2, 0.3, 0.5)])
+           + [("lead", T) for T in (0.1, 0.2, 0.3, 0.5)]
+           + [("kfcv", q) for q in (1, 10, 100, 1e3, 1e4)]
+           + [("kfp", (w, z, q)) for w in (8.0, 12.0, 16.0) for z in (0.3, 0.7, 1.2) for q in (0.3, 3, 30)])
+FAMILIES = ["mean", "ema", "lead", "kfcv", "kfp"]
 BASE_FILTER = ("mean", 1.0)
 
 
@@ -63,8 +72,39 @@ def ema(ep, ang, tau):
     return y
 
 
+def kalman_lti(F, Q, H_meas, H_out, R, y):
+    """Steady-state Kalman filter as a linear IIR filter (scipy lfilter); starts settled at y[0]."""
+    from scipy.signal import ss2tf, lfilter, lfilter_zi
+    n = F.shape[0]
+    P = np.eye(n)
+    for _ in range(5000):
+        Pp = F @ P @ F.T + Q
+        Kg = Pp @ H_meas.T / (H_meas @ Pp @ H_meas.T + R)
+        Pn = (np.eye(n) - Kg @ H_meas) @ Pp
+        if np.allclose(Pn, P, rtol=1e-10, atol=1e-14):
+            break
+        P = Pn
+    Af = (np.eye(n) - Kg @ H_meas) @ F
+    b, a = ss2tf(Af, Kg, H_out @ Af, H_out @ Kg)
+    b, a = np.atleast_1d(b.ravel()), np.atleast_1d(a.ravel())
+    dc = np.sum(b) / np.sum(a)            # = 1 for an unbiased filter; guard rounding
+    return lfilter(b, a, y, zi=lfilter_zi(b, a) * y[0])[0] / dc
+
+
 def filtered(ep, ang, filt):
     kind, p = filt
+    if kind in ("kfcv", "kfp"):
+        from scipy.linalg import expm
+        dt = float(np.median(np.diff(ep)))
+        if kind == "kfcv":
+            F = np.array([[1, dt], [0, 1]])
+            Q = p * np.array([[dt ** 3 / 3, dt ** 2 / 2], [dt ** 2 / 2, dt]])
+            return kalman_lti(F, Q, np.array([[1.0, 0]]), np.array([[1.0, 0]]), 1.0, ang)
+        w, z, q = p
+        Ac = np.array([[0, 1, 0], [-w * w, -2 * z * w, w * w], [0, 0, 0]])
+        F = expm(Ac * dt)
+        Q = np.diag([0.0, 1e-3 * q * dt, q * dt])
+        return kalman_lti(F, Q, np.array([[1.0, 0, 0]]), np.array([[0, 0, 1.0]]), 1.0, ang)
     if kind == "mean":
         return rolling_mean(ep, ang, p)
     if kind == "ema":
@@ -187,6 +227,58 @@ def blocked_cv(model, filt, runs, seeds):
     return {k: np.array(x) for k, x in out.items()}
 
 
+def family_cv(family, runs, seeds):
+    """Blocked CV where the filter setting within the family AND the delay are picked on the training
+    folds only (model K). Returns metrics per seed + which settings were picked."""
+    members = [f_ for f_ in FILTERS if f_[0] == family]
+    out = {k: [] for k in ("all", "graded", "low", "trans")}
+    picked = []
+    for seed in range(seeds):
+        rng = np.random.default_rng(seed)
+        fold_of = [rng.integers(0, FOLDS, int(r["t"][-1] // BLOCK_S) + 1)[(r["t"] // BLOCK_S).astype(int)]
+                   for r in runs]
+        E, V, T = [], [], []
+        for fo in range(FOLDS):
+            test_m = [fi == fo for fi in fold_of]
+            train_m = []
+            for r, tm in zip(runs, test_m):
+                tt = r["t"][tm]
+                near = np.zeros(len(r["t"]), bool)
+                if len(tt):
+                    idx = np.searchsorted(tt, r["t"])
+                    near = np.minimum(np.abs(r["t"] - tt[np.clip(idx - 1, 0, len(tt) - 1)]),
+                                      np.abs(tt[np.clip(idx, 0, len(tt) - 1)] - r["t"])) <= BUFFER_S
+                train_m.append(~tm & ~near)
+            best = None
+            for f_ in members:
+                p, d = fit("K", f_, runs, train_m)
+                e, v, tr = errors("K", f_, p, d, runs, train_m)
+                if best is None or np.mean(e ** 2) < best[0]:
+                    best = (np.mean(e ** 2), f_, p, d)
+            _, f_, p, d = best
+            picked.append(f_[1])
+            e, v, tr = errors("K", f_, p, d, runs, test_m)
+            E.append(e); V.append(v); T.append(tr)
+        m = metrics(np.concatenate(E), np.concatenate(V), np.concatenate(T))
+        for k in out:
+            out[k].append(m[k])
+    vals, counts = np.unique([str(x) for x in picked], return_counts=True)
+    return {k: np.array(x) for k, x in out.items()}, dict(zip(vals, counts))
+
+
+def loso_family(family, runs):
+    members = [f_ for f_ in FILTERS if f_[0] == family]
+    res = []
+    for k, test in enumerate(runs):
+        train = [r for i, r in enumerate(runs) if i != k]
+        allm = [np.ones(len(r["v"]), bool) for r in train]
+        best = min(((np.mean(errors("K", f_, *fit("K", f_, train, allm), train, allm)[0] ** 2), f_) for f_ in members))
+        f_ = best[1]
+        p, d = fit("K", f_, train, allm)
+        res.append(metrics(*errors("K", f_, p, d, [test], [np.ones(len(test["v"]), bool)]))["graded"])
+    return res
+
+
 def loso(model, filt, runs):
     res = []
     for k, test in enumerate(runs):
@@ -197,7 +289,8 @@ def loso(model, filt, runs):
 
 
 def fname(filt):
-    return f"{filt[0]} {filt[1]:g}"
+    p = filt[1]
+    return f"{filt[0]} " + (",".join(f"{x:g}" for x in p) if isinstance(p, tuple) else f"{p:g}")
 
 
 def row(label, cv, lo):
@@ -245,6 +338,19 @@ def main():
         if (m, filt) != ("K", BASE_FILTER):
             print(f"  {m:7s} {fname(filt):9s} {100 * np.mean(cv['graded'] < base):5.0f}%   "
                   f"median change {np.median(cv['graded'] - base):+.4f}")
+
+    # ---- stage 3: filter families, setting chosen inside training folds (fair comparison)
+    print("\nSTAGE 3 - filter families, setting + delay chosen on training folds only (model K)\n" + HEAD)
+    st3 = {}
+    for fam in FAMILIES:
+        cv, picks = family_cv(fam, runs, a.seeds)
+        st3[fam] = cv
+        print(row(fam, cv, loso_family(fam, runs)) + f"   picked {picks}")
+    ref = st3["mean"]["graded"]
+    for fam in FAMILIES:
+        if fam != "mean":
+            print(f"  {fam:5s} vs mean family: better in {100 * np.mean(st3[fam]['graded'] < ref):.0f}% of seeds, "
+                  f"median change {np.median(st3[fam]['graded'] - ref):+.4f}")
 
     # ---- whole-data fits for the plot / reference
     allm = [np.ones(len(r["v"]), bool) for r in runs]
