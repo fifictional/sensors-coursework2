@@ -100,7 +100,7 @@ HEADER = [
     "bot_id", "bot_x", "bot_y", "bot_rot_deg", "bot_px",
     "ball_x", "ball_y", "ball_r", "ball_height_px", "ball_height_mm",
     "sent_1", "sent_2", "base_tag_x", "base_tag_y", "base_tag_px",
-    "tube_top_x", "tube_top_y", "tube_top_px", "ball_pct", "note", "frame",
+    "tube_top_x", "tube_top_y", "tube_top_px", "ball_pct", "note", "frame", "lag_ms",
 ]
 
 
@@ -507,6 +507,8 @@ def main():
                 # logger 1.1.0 reads the 2nd number as an uncertainty and needs it >= 0 (CSV keeps the true value)
                 latest[0] = (angle if angle is not None else old_a, max(h, 0.0) if h is not None else old_h)
             speed, unc = latest[0]
+            # exposure -> value handed to the 200 Hz sender (camera buffering + detection + recorder overhead)
+            lag_ms = (time.time() - epoch) * 1e3 if epoch is not None else None
 
             # -------- guided protocol
             step_s = ""
@@ -559,7 +561,7 @@ def main():
                     if ttag else ["", "", ""])
             row += [f(ball_pct, 2)]
             row += ["zeroing" if zeroing_until is not None else note]
-            row += ["" if frame_idx is None else frame_idx]
+            row += ["" if frame_idx is None else frame_idx, f(lag_ms, 1)]
             log.writerow(row)
 
             now = time.monotonic()
@@ -578,6 +580,8 @@ def main():
                    f"fps={fps:.0f}" + (" ZEROING" if zeroing_until is not None else f" [{note}{step_s}]"))
             if args.headless and now - last_print > 1.0:
                 ok = f" serial={sent_lines[0]}" if ser else ""
+                if lag_ms is not None:
+                    ok += f" lag={lag_ms:.0f}ms"
                 if recorder is not None:
                     ok += (f" rec={recorder.written} drop={recorder.dropped} q={recorder.q.qsize()}"
                            + (f" REC ERROR: {recorder.error}" if recorder.error else ""))
