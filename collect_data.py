@@ -46,6 +46,8 @@ Calibration runs (recommended):
 While it runs, type in the terminal (then Enter):
     z            re-zero pendulum + ball base (fan OFF), over the next --zero-s seconds
     q            stop and save
+    vdas 3.62    tunnel offset shown by the logger after it zeroed (fan off) -> the streamed speed is
+                 shifted to this session's reference (wind_model.vdas_adjust); 'vdas none' turns it off
     any text     a note, written in the 'note' column of every row from now on
                  (e.g. type  max  /  3/4  /  off  as you change the fan)
 In the preview window (if not --headless) the keys z and q work too.
@@ -101,6 +103,7 @@ HEADER = [
     "ball_x", "ball_y", "ball_r", "ball_height_px", "ball_height_mm",
     "sent_1", "sent_2", "base_tag_x", "base_tag_y", "base_tag_px",
     "tube_top_x", "tube_top_y", "tube_top_px", "ball_pct", "note", "frame", "lag_ms",
+    "speed_uncorrected", "vdas_off",
 ]
 
 
@@ -248,6 +251,11 @@ def main():
                          "the camera is; with --stream-raw this %% is sent instead of pixels")
     ap.add_argument("--base-y", type=float, help="skip auto-zero: ball's resting y, px")
     ap.add_argument("--k", type=float, help="K for the streamed speed (default: K_CALIBRATED in wind_model.py)")
+    ap.add_argument("--vdas-offset", type=float,
+                    help="logger's tunnel offset this session, Pa (same as typing 'vdas <x>'): "
+                         "shifts the streamed speed from cal1's offset to this one")
+    ap.add_argument("--vdas-rho", type=float, default=wind_model.RHO_VDAS,
+                    help="air density the logger uses (from the pressure/temperature typed in it)")
     ap.add_argument("--avg-s", type=float, default=1.0, help="averaging window of the streamed speed")
     ap.add_argument("--protocol", choices=PROTOCOLS.keys(),
                     help="guided fan profile: tells you what to set and when, labels each step")
@@ -325,6 +333,8 @@ def main():
         "args": vars(args), "camera_locked": camera, "csv": os.path.basename(csv_path),
         "wind_model_K": round(wind_model.small_angle_k(), 3),
         "K_used": wind_model.active_k(args.k),
+        "vdas_correction": {"off_cal": wind_model.OFF_CAL, "rho": args.vdas_rho,
+                            "set": [] if args.vdas_offset is None else [[0.0, args.vdas_offset]]},
         "uncertainty_model": {"floor": wind_model.UNC_FLOOR, "window_gain": wind_model.UNC_WINDOW_GAIN,
                               "vdas_quant": "1 Pa"},
     }
@@ -357,6 +367,8 @@ def main():
     proto = PROTOCOLS.get(args.protocol) if args.protocol else None
     proto_t0, proto_step, proto_done = None, -1, False
     history = []                    # (t, angle) for the streamed speed
+    vdas_off = args.vdas_offset     # logger's tunnel offset this session (None = no correction)
+    speed_unc = None                # streamed speed before the offset correction
     n_frames = n_line = n_ball = 0
     t_first = t_last = None
     max_gap = 0.0
@@ -497,6 +509,9 @@ def main():
                 avg = wind_model.wind_speed(sum(a for _, a in history) / len(history), args.k)
                 if avg is not None:
                     wsd = float(np.std(speeds, ddof=1)) if len(speeds) >= 2 else 0.0
+                    speed_unc = avg
+                    if vdas_off is not None:
+                        avg = wind_model.vdas_adjust(avg, vdas_off, rho=args.vdas_rho)
                     latest[0] = (avg, wind_model.speed_uncertainty(avg, wsd))
             if args.stream_raw:     # calibration: raw angle + ball height (last valid values)
                 old_a, old_h = latest[0]
@@ -534,6 +549,23 @@ def main():
                 cmd = commands.pop(0)
                 if cmd == "q":
                     raise KeyboardInterrupt
+                if cmd.lower().startswith("vdas"):
+                    val = cmd[4:].strip()
+                    try:
+                        vdas_off = None if val.lower() in ("", "none") else float(val)
+                    except ValueError:
+                        print(f"didn't understand '{cmd}': type e.g.  vdas 3.62  or  vdas none")
+                        continue
+                    meta["vdas_correction"]["set"].append([round(t, 2), vdas_off])
+                    if vdas_off is None:
+                        print("vdas correction OFF")
+                    else:
+                        print(f"vdas offset {vdas_off:g} Pa (cal1 {wind_model.OFF_CAL:g}): shift "
+                              f"{wind_model.OFF_CAL - vdas_off:+.2f} Pa, fan-off reading "
+                              f"{wind_model.vdas_rest_speed(vdas_off, args.vdas_rho):.2f} m/s; "
+                              f"2 m/s -> {wind_model.vdas_adjust(2.0, vdas_off, rho=args.vdas_rho):.2f}, "
+                              f"10 -> {wind_model.vdas_adjust(10.0, vdas_off, rho=args.vdas_rho):.2f}")
+                    continue
                 if cmd == "z":
                     zeroing_until, zero_t0 = t + args.zero_s, t
                     zero_buf = {"line": [], "ball": []}
@@ -562,6 +594,7 @@ def main():
             row += [f(ball_pct, 2)]
             row += ["zeroing" if zeroing_until is not None else note]
             row += ["" if frame_idx is None else frame_idx, f(lag_ms, 1)]
+            row += [f(speed_unc), "" if vdas_off is None else f"{vdas_off:g}"]
             log.writerow(row)
 
             now = time.monotonic()
@@ -582,6 +615,8 @@ def main():
                 ok = f" serial={sent_lines[0]}" if ser else ""
                 if lag_ms is not None:
                     ok += f" lag={lag_ms:.0f}ms"
+                if vdas_off is not None:
+                    ok += f" vdas={vdas_off:g}"
                 if recorder is not None:
                     ok += (f" rec={recorder.written} drop={recorder.dropped} q={recorder.q.qsize()}"
                            + (f" REC ERROR: {recorder.error}" if recorder.error else ""))

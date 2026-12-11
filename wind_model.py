@@ -59,6 +59,28 @@ UNC_WINDOW_GAIN = 0.75
 RHO_REF = 1.20            # kg/m^3, for the reference's Pa -> m/s step
 
 
+# Tunnel-offset correction (the CW1 demo lesson). The logger zeroes the VDAS at the start of each
+# session ("tunnel offset") and reports v = sqrt(2|pa_raw - offset|/rho) with pa_raw in WHOLE Pa,
+# so the reference's reading of the same air shifts from session to session. K was fitted against
+# cal1's reference, so at another session the speed is moved by the change in offset, read off the
+# logger before the run (Pi command 'vdas <offset>' or --vdas-offset):
+#   v' = sqrt(max(v^2 - 2 (OFF_CAL - off_now)/rho, 0)),  then  v' >= VDAS fan-off reading
+# Same form as CW1's post-hoc fix (MSE 0.169 -> 0.119). UNVALIDATED for CW2 until a 2nd session.
+OFF_CAL = 4.05            # Pa, logger tunnel offset during cal1 (pa_raw - pa_corrected in _vdas.csv)
+RHO_VDAS = 1.21           # kg/m^3, the logger's density in cal1 (2|pa_corrected|/v^2 = 1.208)
+
+
+def vdas_rest_speed(off_now, rho=RHO_VDAS):
+    """What the logger shows with the fan off: rest reading is the nearest whole Pa to the offset."""
+    return math.sqrt(2 * abs(round(off_now) - off_now) / rho)
+
+
+def vdas_adjust(v, off_now, off_cal=OFF_CAL, rho=RHO_VDAS):
+    """Move a speed calibrated at cal1's tunnel offset to what the reference reads at off_now."""
+    shifted = math.sqrt(max(v * v - 2 * (off_cal - off_now) / rho, 0.0))
+    return max(shifted, vdas_rest_speed(off_now, rho))
+
+
 def vdas_quant_sd(v):
     """sd [m/s] of the tunnel reference's whole-Pa rounding at speed v (uniform, step/sqrt(12))."""
     return 1.0 / (RHO_REF * max(v, 1.5) * math.sqrt(12))
