@@ -76,6 +76,7 @@ import wind_model
 
 ZERO_MIN_FRAMES = 20        # pendulum frames (both tags seen) needed in the zeroing window...
 ZERO_MIN_SPAN_S = 1.0       # ...spread over at least this long
+VIEW_HZ = 20                # preview window / MJPEG redraw rate (every frame is still processed + logged)
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
@@ -373,6 +374,7 @@ def main():
     t_first = t_last = None
     max_gap = 0.0
     last_print = last_flush = time.monotonic()
+    last_view = 0.0                 # the window / MJPEG view is redrawn at most VIEW_HZ
 
     print(f"logging to {csv_path}")
     if zeroing_until is not None:
@@ -611,7 +613,7 @@ def main():
                 h_s += f"/{ball_pct:.1f}%"
             msg = (f"t={t:6.1f}s angle={ang_s} ball={h_s} sent={speed:.2f}±{unc:.2f} "
                    f"fps={fps:.0f}" + (" ZEROING" if zeroing_until is not None else f" [{note}{step_s}]"))
-            if args.headless and now - last_print > 1.0:
+            if now - last_print > 1.0:     # status line in the terminal, also when a window is open
                 ok = f" serial={sent_lines[0]}" if ser else ""
                 if lag_ms is not None:
                     ok += f" lag={lag_ms:.0f}ms"
@@ -624,6 +626,9 @@ def main():
                 last_print = now
             if args.headless and not args.stream:
                 continue
+            if now - last_view < 1.0 / VIEW_HZ:   # drawing every frame would cost detection time
+                continue
+            last_view = now
 
             view = frame.copy()
             for g in tags.values():
