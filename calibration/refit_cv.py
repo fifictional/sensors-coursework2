@@ -1,28 +1,37 @@
 #!/usr/bin/env python3
 """
-Refit the pendulum calibration on ALL tunnel runs and compare models on held-out data.
+Refit the pendulum calibration on ALL tunnel runs and compare filters + models on held-out data.
 
 Scoring is simulated the way the logger scores the live stream: each tunnel (VDAS) sample takes the
-newest Pi value at that moment on the laptop clock. The Pi value is the 1 s rolling mean of the
-angle (as collect_data.py streams), plus an optional extra delay, put through the model.
+newest Pi value at that moment on the laptop clock (Pi rows are put on that clock by analyse_run.load).
+The Pi value = filter(angle) -> model -> speed, everything causal (only past frames), plus an
+optional extra delay that is fitted in training.
 
-Models (x = sqrt(tan|angle|)):
-  K        v = K x                              (current Pi model, 1 parameter)
-  K,n      v = K tan^n                          (free exponent)
-  tan0     v = K sqrt(max(tan - t0, 0))         (a threshold: pendulum needs some tilt before flow shows)
-  hinge    v = K x - b1 max(x1 - x, 0) - b2 max(x2 - x, 0)   (low-end correction, high end stays K x)
+Filters on the zeroed pendulum angle (per camera frame):
+  mean W      rolling mean over the last W s (the Pi streams mean 1.0)
+  ema TAU     exponential smoothing, time constant TAU s
+  lead T      1 s mean + T * (its slope over the last 0.5 s): undoes part of the averaging lag
+Models (t = tan|angle|, x = sqrt t):
+  K         v = K x                                    current Pi model
+  K,n       v = K t^n                                  free exponent
+  tan0      v = K sqrt(max(t - t0, 0))                 tilt threshold
+  hinge     v = K x - b1 max(X1 - x, 0) - b2 max(X2 - x, 0)   low-end bends
+  drag      K^2 t = v^2 + a v  ->  v = (sqrt(a^2 + 4 K^2 t) - a) / 2
+            (drag = linear + quadratic in v: the drag coefficient rises at low speed / Reynolds number)
+  lookup    monotone piecewise-linear curve in x through fixed knots (most flexible)
 
 Validation (nothing is fitted on the data it is scored on):
-  1. leave-one-session-out: fit on one run, test on the other;
+  1. leave-one-session-out: fit on the other runs, score this one;
   2. blocked folds: each run cut into 20 s blocks, blocks dealt into 5 folds at random, 2 s buffers
-     around every test block dropped from training; repeated over many seeds.
-Scores: all samples, the graded range (tunnel 2-10.5 m/s) and the low band (tunnel 2-4 m/s).
+     around every test block dropped from training, repeated over --seeds seeds.
+Scores: all samples, graded range (tunnel 2-10.5 m/s), low band (2-4 m/s) and transients (the tunnel
+speed moves > 0.6 m/s within +-2 s: steps and ramps).
 
     py -3.10 calibration/refit_cv.py data/cal1_20261210 data/cal2_20261211 [--seeds 30] [--tag 2026-12-11]
 """
 import argparse, os, sys
 import numpy as np
-from scipy.optimize import least_squares
+from scipy.optimize import least_squares, lsq_linear
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
@@ -30,72 +39,174 @@ import matplotlib.pyplot as plt
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import analyse_run as A  # noqa: E402  (load(): Pi rows on the laptop clock + VDAS)
 
-AVG_S = 1.0
 DELAYS = (0.0, 0.1, 0.2, 0.3)
 BLOCK_S, BUFFER_S, FOLDS = 20.0, 2.0, 5
+FILTERS = ([("mean", w) for w in (0.3, 0.5, 0.7, 1.0, 1.5)]
+           + [("ema", tau) for tau in (0.1, 0.2, 0.3, 0.5)]
+           + [("lead", T) for T in (0.1, 0.2, 0.3, 0.5)])
+BASE_FILTER = ("mean", 1.0)
+
+
+# ------------------------------------------------------------------ data
+def rolling_mean(ep, ang, w):
+    cs = np.r_[0.0, np.cumsum(ang)]
+    j = np.searchsorted(ep, ep - w, side="right")
+    i = np.arange(len(ep))
+    return (cs[i + 1] - cs[j]) / np.maximum(i + 1 - j, 1)
+
+
+def ema(ep, ang, tau):
+    y = np.empty_like(ang); y[0] = ang[0]
+    k = 1 - np.exp(-np.diff(ep, prepend=ep[0]) / tau)
+    for n in range(1, len(ang)):
+        y[n] = y[n - 1] + k[n] * (ang[n] - y[n - 1])
+    return y
+
+
+def filtered(ep, ang, filt):
+    kind, p = filt
+    if kind == "mean":
+        return rolling_mean(ep, ang, p)
+    if kind == "ema":
+        return ema(ep, ang, p)
+    m = rolling_mean(ep, ang, 1.0)                     # lead: 1 s mean + T * slope of it
+    j = np.clip(np.searchsorted(ep, ep - 0.5), 0, len(ep) - 1)
+    slope = (m - m[j]) / np.maximum(ep - ep[j], 1e-3)
+    return m + p * slope
 
 
 def prepare(run_dir):
-    """Per VDAS sample: tunnel speed, run time, and the streamed 1 s mean angle for each delay."""
     P, ve, vv, name = A.load(run_dir)
     ok = (P["src"] == "line") & np.isfinite(P["angle_deg"])
     ep, ang = P["epoch"][ok], P["angle_deg"][ok]
     fan_on = ve[np.argmax(vv > 1.5)]
     rest = (ep > ep[0] + 2) & (ep < fan_on - 2)
     ang = ang - np.median(ang[rest])
-    cs = np.r_[0.0, np.cumsum(ang)]
-    out = {"name": name, "v": vv, "t": ve - ve[0], "ang": {}}
-    keep = (ve > ep[0] + AVG_S + 0.5) & (ve < ep[-1])
-    for d in DELAYS:
-        i = np.searchsorted(ep, ve - d, side="right") - 1          # newest frame at time t - d
-        i = np.clip(i, 0, len(ep) - 1)
-        j = np.searchsorted(ep, ep[i] - AVG_S, side="right")       # frames within the last 1 s
-        out["ang"][d] = np.abs((cs[i + 1] - cs[j]) / np.maximum(i + 1 - j, 1))
-    for k in ("v", "t"):
-        out[k] = out[k][keep]
-    out["ang"] = {d: a[keep] for d, a in out["ang"].items()}
-    return out
+    keep = (ve > ep[0] + 2.0) & (ve < ep[-1])
+    ve, vv = ve[keep], vv[keep]
+    r = {"name": name[:4], "v": vv, "t": ve - ve[0], "f": {}}
+    r["trans"] = np.array([np.ptp(vv[np.abs(ve - t) <= 2]) > 0.6 for t in ve])
+    for filt in FILTERS:
+        fa = filtered(ep, ang, filt)
+        for d in DELAYS:
+            i = np.clip(np.searchsorted(ep, ve - d, side="right") - 1, 0, len(ep) - 1)
+            r["f"][(filt, d)] = np.abs(fa[i])          # newest Pi value at time t - d
+    return r
 
 
+# ------------------------------------------------------------------ models
 def tanr(a):
     return np.tan(np.radians(np.minimum(a, 89.0)))
 
 
+X1, X2 = 3.5 / 7.4, 5.0 / 7.4                       # hinge knots (K 7.40 puts 3.5 and 5 m/s there)
+KNOTS = np.array([0.0, 0.3, 0.4, 0.5, 0.6, 0.75, 0.95, 1.2, 1.45, 1.7])   # lookup knots in x
+
+
+def lookup_basis(x):
+    B = [np.ones_like(x)]
+    for k in range(1, len(KNOTS)):
+        B.append(np.clip((x - KNOTS[k - 1]) / (KNOTS[k] - KNOTS[k - 1]), 0, 1))
+    return np.stack(B, 1)
+
+
+def drag_v(p, a):
+    K, aa = p
+    return (np.sqrt(np.maximum(aa * aa + 4 * K * K * tanr(a), 0)) - aa) / 2
+
+
 MODELS = {
-    "K":     (np.array([7.4]),            lambda p, a: p[0] * np.sqrt(tanr(a))),
-    "K,n":   (np.array([7.4, 0.5]),       lambda p, a: p[0] * tanr(a) ** p[1]),
-    "tan0":  (np.array([7.4, 0.0]),       lambda p, a: p[0] * np.sqrt(np.maximum(tanr(a) - p[1], 0))),
-    "hinge": (np.array([7.4, 0.0, 0.0]),  lambda p, a: np.maximum(
+    "K":      (np.array([7.4]),           lambda p, a: p[0] * np.sqrt(tanr(a))),
+    "K,n":    (np.array([7.4, 0.5]),      lambda p, a: p[0] * tanr(a) ** p[1]),
+    "tan0":   (np.array([7.4, 0.0]),      lambda p, a: p[0] * np.sqrt(np.maximum(tanr(a) - p[1], 0))),
+    "hinge":  (np.array([7.4, 0.0, 0.0]), lambda p, a: np.maximum(
         p[0] * np.sqrt(tanr(a)) - p[1] * np.maximum(X1 - np.sqrt(tanr(a)), 0)
         - p[2] * np.maximum(X2 - np.sqrt(tanr(a)), 0), 0)),
+    "drag":   (np.array([7.4, 0.0]),      drag_v),
+    "lookup": (None,                       lambda p, a: lookup_basis(np.sqrt(tanr(a))) @ p),
 }
-X1, X2 = 3.5 / 7.4, 5.0 / 7.4        # hinge knots: where K 7.40 puts 3.5 and 5 m/s
 
 
-def fit(model, runs, masks):
-    """Fit params + delay on the masked samples of the runs; returns (params, delay)."""
+def fit_params(model, a, v):
     p0, f = MODELS[model]
+    if model == "lookup":                 # monotone: value at 0 and every increment >= 0
+        return lsq_linear(lookup_basis(np.sqrt(tanr(a))), v, bounds=(0, np.inf)).x
+    return least_squares(lambda p: f(p, a) - v, p0).x
+
+
+def fit(model, filt, runs, masks):
     best = None
     for d in DELAYS:
-        a = np.concatenate([r["ang"][d][m] for r, m in zip(runs, masks)])
+        a = np.concatenate([r["f"][(filt, d)][m] for r, m in zip(runs, masks)])
         v = np.concatenate([r["v"][m] for r, m in zip(runs, masks)])
-        res = least_squares(lambda p: f(p, a) - v, p0)
-        mse = np.mean(res.fun ** 2)
+        p = fit_params(model, a, v)
+        mse = np.mean((MODELS[model][1](p, a) - v) ** 2)
         if best is None or mse < best[0]:
-            best = (mse, res.x, d)
+            best = (mse, p, d)
     return best[1], best[2]
 
 
-def score(model, p, d, runs, masks):
+def errors(model, filt, p, d, runs, masks):
     f = MODELS[model][1]
-    pred = np.concatenate([f(p, r["ang"][d][m]) for r, m in zip(runs, masks)])
+    pred = np.concatenate([f(p, r["f"][(filt, d)][m]) for r, m in zip(runs, masks)])
     v = np.concatenate([r["v"][m] for r, m in zip(runs, masks)])
-    e2 = (pred - v) ** 2
-    g = (v >= 2) & (v <= 10.5)
-    lo = (v >= 2) & (v < 4)
-    return {"all": e2.mean(), "graded": e2[g].mean() if g.any() else np.nan,
-            "low": e2[lo].mean() if lo.any() else np.nan, "n_low": int(lo.sum()),
-            "_pred": pred, "_v": v}
+    tr = np.concatenate([r["trans"][m] for r, m in zip(runs, masks)])
+    return pred - v, v, tr
+
+
+def metrics(e, v, tr):
+    g = (v >= 2) & (v <= 10.5); lo = (v >= 2) & (v < 4)
+    nan = lambda m: np.mean(e[m] ** 2) if m.any() else np.nan
+    return {"all": np.mean(e ** 2), "graded": nan(g), "low": nan(lo), "trans": nan(tr & g)}
+
+
+def blocked_cv(model, filt, runs, seeds):
+    out = {k: [] for k in ("all", "graded", "low", "trans")}
+    for seed in range(seeds):
+        rng = np.random.default_rng(seed)
+        fold_of = [rng.integers(0, FOLDS, int(r["t"][-1] // BLOCK_S) + 1)[(r["t"] // BLOCK_S).astype(int)]
+                   for r in runs]
+        E, V, T = [], [], []
+        for fo in range(FOLDS):
+            test_m = [fi == fo for fi in fold_of]
+            train_m = []
+            for r, tm in zip(runs, test_m):
+                tt = r["t"][tm]
+                near = np.zeros(len(r["t"]), bool)
+                if len(tt):
+                    idx = np.searchsorted(tt, r["t"])
+                    near = np.minimum(np.abs(r["t"] - tt[np.clip(idx - 1, 0, len(tt) - 1)]),
+                                      np.abs(tt[np.clip(idx, 0, len(tt) - 1)] - r["t"])) <= BUFFER_S
+                train_m.append(~tm & ~near)
+            p, d = fit(model, filt, runs, train_m)
+            e, v, tr = errors(model, filt, p, d, runs, test_m)
+            E.append(e); V.append(v); T.append(tr)
+        m = metrics(np.concatenate(E), np.concatenate(V), np.concatenate(T))
+        for k in out:
+            out[k].append(m[k])
+    return {k: np.array(x) for k, x in out.items()}
+
+
+def loso(model, filt, runs):
+    res = []
+    for k, test in enumerate(runs):
+        train = [r for i, r in enumerate(runs) if i != k]
+        p, d = fit(model, filt, train, [np.ones(len(r["v"]), bool) for r in train])
+        res.append(metrics(*errors(model, filt, p, d, [test], [np.ones(len(test["v"]), bool)]))["graded"])
+    return res
+
+
+def fname(filt):
+    return f"{filt[0]} {filt[1]:g}"
+
+
+def row(label, cv, lo):
+    return (f"  {label:16s} " + " ".join(f"{cv[k].mean():6.3f}({cv[k].std():.3f})" for k in ("all", "graded", "low", "trans"))
+            + "   LOSO " + " / ".join(f"{x:.3f}" for x in lo))
+
+
+HEAD = (f"  {'':16s} {'all':>13s} {'graded':>13s} {'low 2-4':>13s} {'transient':>13s}   "
+        "leave-one-session-out graded (test run order)")
 
 
 def main():
@@ -107,87 +218,71 @@ def main():
     a = ap.parse_args()
     runs = [prepare(r) for r in a.runs]
     for r in runs:
-        print(f"{r['name']}: {len(r['v'])} tunnel samples, {np.sum((r['v'] >= 2) & (r['v'] < 4)) / 4:.0f} s at 2-4 m/s")
+        print(f"{r['name']}: {len(r['v'])} tunnel samples, {np.sum((r['v'] >= 2) & (r['v'] < 4)) / 4:.0f} s at 2-4 m/s, "
+              f"{r['trans'].mean() * 100:.0f}% transient")
+    print(f"\nheld-out MSE, mean(sd) over {a.seeds} seeds of blocked {FOLDS}-fold CV "
+          f"({BLOCK_S:g} s blocks, {BUFFER_S:g} s buffers); delay fitted in training from {DELAYS}")
 
-    # ---- whole-data fits (for reference; NOT a test score)
-    print("\nfit on everything (reference only):")
-    full = {}
-    for m in MODELS:
-        p, d = fit(m, runs, [np.ones(len(r["v"]), bool) for r in runs])
-        full[m] = (p, d)
-        print(f"  {m:6s} params {np.round(p, 4)}  delay {d}")
+    # ---- stage 1: filters, model K
+    print("\nSTAGE 1 - filters (model K)\n" + HEAD)
+    st1 = {}
+    for filt in FILTERS:
+        st1[filt] = (blocked_cv("K", filt, runs, a.seeds), loso("K", filt, runs))
+        print(row(fname(filt) + (" (Pi now)" if filt == BASE_FILTER else ""), *st1[filt]))
+    best_f = min(FILTERS, key=lambda f_: st1[f_][0]["graded"].mean())
+    print(f"  best filter on graded: {fname(best_f)}")
 
-    # ---- 1. leave-one-session-out
-    print("\nleave-one-session-out (fit on one run, score the other):  MSE all / graded 2-10.5 / low 2-4")
-    loso = {m: [] for m in MODELS}
-    for k, test in enumerate(runs):
-        train = [r for i, r in enumerate(runs) if i != k]
+    # ---- stage 2: models, with the Pi's filter and with the best filter
+    st2 = {}
+    for filt in dict.fromkeys([BASE_FILTER, best_f]):
+        print(f"\nSTAGE 2 - models with filter {fname(filt)}\n" + HEAD)
         for m in MODELS:
-            p, d = fit(m, train, [np.ones(len(r["v"]), bool) for r in train])
-            s = score(m, p, d, [test], [np.ones(len(test["v"]), bool)])
-            loso[m].append(s)
-            print(f"  test {test['name'][:4]}  {m:6s} {s['all']:.3f} / {s['graded']:.3f} / {s['low']:.3f}"
-                  f"   (params {np.round(p, 3)}, delay {d})")
+            st2[(m, filt)] = (blocked_cv(m, filt, runs, a.seeds), loso(m, filt, runs))
+            print(row(m, *st2[(m, filt)]))
+    base = st2[("K", BASE_FILTER)][0]["graded"]
+    print("\npaired over seeds vs the Pi now (K, mean 1): % of seeds better on graded MSE")
+    for (m, filt), (cv, _) in st2.items():
+        if (m, filt) != ("K", BASE_FILTER):
+            print(f"  {m:7s} {fname(filt):9s} {100 * np.mean(cv['graded'] < base):5.0f}%   "
+                  f"median change {np.median(cv['graded'] - base):+.4f}")
 
-    # ---- 2. blocked folds over seeds
-    res = {m: {"all": [], "graded": [], "low": []} for m in MODELS}
-    for seed in range(a.seeds):
-        rng = np.random.default_rng(seed)
-        fold_of = [rng.integers(0, FOLDS, int(r["t"][-1] // BLOCK_S) + 1)[(r["t"] // BLOCK_S).astype(int)]
-                   for r in runs]
-        preds = {m: [] for m in MODELS}
-        for fo in range(FOLDS):
-            test_m = [fi == fo for fi in fold_of]
-            train_m = []
-            for r, tm in zip(runs, test_m):
-                tt = r["t"][tm]
-                near = np.zeros(len(r["t"]), bool)
-                if len(tt):
-                    idx = np.searchsorted(tt, r["t"])
-                    lo_ = np.abs(r["t"] - tt[np.clip(idx - 1, 0, len(tt) - 1)])
-                    hi_ = np.abs(tt[np.clip(idx, 0, len(tt) - 1)] - r["t"])
-                    near = np.minimum(lo_, hi_) <= BUFFER_S
-                train_m.append(~tm & ~near)
-            for m in MODELS:
-                p, d = fit(m, runs, train_m)
-                s = score(m, p, d, runs, test_m)
-                preds[m].append((s["_pred"], s["_v"]))
-        for m in MODELS:
-            pr = np.concatenate([x[0] for x in preds[m]]); v = np.concatenate([x[1] for x in preds[m]])
-            e2 = (pr - v) ** 2; g = (v >= 2) & (v <= 10.5); lo = (v >= 2) & (v < 4)
-            res[m]["all"].append(e2.mean()); res[m]["graded"].append(e2[g].mean()); res[m]["low"].append(e2[lo].mean())
-    print(f"\nblocked {FOLDS}-fold, {BLOCK_S:g} s blocks, {BUFFER_S:g} s buffers, {a.seeds} seeds:  "
-          "held-out MSE mean (sd over seeds)")
-    print(f"  {'model':6s} {'all':>15s} {'graded 2-10.5':>15s} {'low 2-4':>15s}")
-    for m in MODELS:
-        print(f"  {m:6s} " + " ".join(f"{np.mean(res[m][k]):7.3f} ({np.std(res[m][k]):.3f})" for k in ("all", "graded", "low")))
-    wins = np.mean(np.array(res["hinge"]["graded"]) < np.array(res["K"]["graded"]))
-    print(f"  hinge beats K on graded MSE in {100 * wins:.0f}% of seeds")
+    # ---- whole-data fits for the plot / reference
+    allm = [np.ones(len(r["v"]), bool) for r in runs]
+    full = {m: fit(m, best_f, runs, allm) for m in MODELS}
+    print(f"\nfit on everything with {fname(best_f)} (reference only, not a score):")
+    for m, (p, d) in full.items():
+        print(f"  {m:7s} delay {d}  params {np.round(p, 3)}")
 
     # ---- plot
     os.makedirs(a.out, exist_ok=True)
-    fig, ax = plt.subplots(1, 2, figsize=(12, 4.8))
+    fig, ax = plt.subplots(1, 3, figsize=(17, 4.8))
+    labels = [fname(f_) for f_ in FILTERS]
+    for key, c, off in (("graded", "#2a6f97", -0.2), ("trans", "#e09f3e", 0.2)):
+        mu = [st1[f_][0][key].mean() for f_ in FILTERS]; sd = [st1[f_][0][key].std() for f_ in FILTERS]
+        ax[0].bar(np.arange(len(FILTERS)) + off, mu, 0.4, yerr=sd, color=c, capsize=2,
+                  label={"graded": "graded 2-10.5", "trans": "transients"}[key])
+    ax[0].set_xticks(np.arange(len(FILTERS)), labels, rotation=45, ha="right")
+    ax[0].set_ylabel("held-out MSE, (m/s)^2"); ax[0].set_title("Filters (model K)"); ax[0].legend(frameon=False)
+    keys = list(st2)
+    for k_, (key, c) in enumerate((("graded", "#2a6f97"), ("low", "#d1495b"), ("trans", "#e09f3e"))):
+        mu = [st2[x][0][key].mean() for x in keys]; sd = [st2[x][0][key].std() for x in keys]
+        ax[1].bar(np.arange(len(keys)) + (k_ - 1) * 0.27, mu, 0.27, yerr=sd, color=c, capsize=2,
+                  label={"graded": "graded", "low": "low 2-4", "trans": "transients"}[key])
+    ax[1].set_xticks(np.arange(len(keys)), [f"{m}\n{fname(f_)}" for m, f_ in keys], fontsize=7)
+    ax[1].set_ylim(0, min(1.0, ax[1].get_ylim()[1])); ax[1].set_title("Models"); ax[1].legend(frameon=False)
     colors = ["#2a6f97", "#d1495b", "#3a7d44", "#8e6c8a"]
     for r, c in zip(runs, colors):
-        steady = np.array([np.ptp(r["v"][np.abs(r["t"] - t) <= 2]) <= 0.6 for t in r["t"]])
-        ax[0].scatter(r["ang"][0.0][steady], r["v"][steady], s=6, color=c, alpha=.5, label=r["name"][:4] + " (steady)")
+        st = ~r["trans"]
+        ax[2].scatter(r["f"][(best_f, 0.0)][st], r["v"][st], s=6, color=c, alpha=.5, label=r["name"] + " steady")
     th = np.linspace(0.05, 70, 400)
-    for m, ls in (("K", "-"), ("hinge", "--"), ("K,n", ":")):
-        p, d = full[m]
-        ax[0].plot(th, MODELS[m][1](p, th), ls, color="#333", lw=1.4, label=f"{m} fit (all data)")
-    ax[0].set_xlabel("1 s mean pendulum angle, deg"); ax[0].set_ylabel("tunnel speed, m/s")
-    ax[0].set_title("Calibration models vs steady tunnel points"); ax[0].legend(frameon=False, fontsize=8)
-    ms = list(MODELS); xs = np.arange(len(ms)); w = 0.25
-    for k, (key, c) in enumerate((("all", "#888"), ("graded", "#2a6f97"), ("low", "#d1495b"))):
-        mu = [np.mean(res[m][key]) for m in ms]; sd = [np.std(res[m][key]) for m in ms]
-        ax[1].bar(xs + (k - 1) * w, mu, w, yerr=sd, color=c, label={"all": "all", "graded": "graded 2-10.5",
-                                                                      "low": "low 2-4"}[key], capsize=3)
-    ax[1].set_xticks(xs, ms); ax[1].set_ylabel("held-out MSE, (m/s)^2")
-    ax[1].set_title(f"Blocked CV, {a.seeds} seeds (error bar = sd over seeds)"); ax[1].legend(frameon=False)
+    for m, ls in (("K", "-"), ("drag", "--"), ("lookup", ":")):
+        ax[2].plot(th, MODELS[m][1](full[m][0], th), ls, color="#333", lw=1.4, label=f"{m} (all data)")
+    ax[2].set_xlabel(f"filtered angle ({fname(best_f)}), deg"); ax[2].set_ylabel("tunnel speed, m/s")
+    ax[2].set_title("Fits vs steady points"); ax[2].legend(frameon=False, fontsize=8)
     for x_ in ax:
         x_.spines[["top", "right"]].set_visible(False); x_.grid(alpha=.25)
     fig.tight_layout()
-    path = os.path.join(a.out, f"{a.tag}_refit_01_cv.png")
+    path = os.path.join(a.out, f"{a.tag}_refit_02_filters-models.png")
     fig.savefig(path, dpi=130)
     print("plot:", path)
 
