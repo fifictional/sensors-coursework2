@@ -1,0 +1,91 @@
+{
+  "script": "collect_data.py",
+  "started": "2026-12-11T13:00:34.584519+00:00",
+  "host": "raspberrypi",
+  "git": "4bd5377",
+  "ntp_synchronized": "yes",
+  "args": {
+    "name": "cal2",
+    "out_dir": "/home/comp0219/sensors-coursework2/runs",
+    "family": "36h11",
+    "top_id": 4,
+    "bottom_id": 3,
+    "tag_size_mm": 30.0,
+    "video": null,
+    "record": true,
+    "record_quality": 95,
+    "record_fps": 60.0,
+    "width": 640,
+    "height": 480,
+    "exposure_us": 4000,
+    "gain": 8.0,
+    "no_lock": false,
+    "ball_colour": "green",
+    "hsv": null,
+    "min_radius": 8,
+    "min_circularity": 0.6,
+    "zero_s": 3.0,
+    "zero_angle": null,
+    "zero_max_sd": 0.1,
+    "base_id": 5,
+    "tube_top_id": null,
+    "base_y": null,
+    "k": null,
+    "vdas_offset": null,
+    "vdas_rho": 1.21,
+    "avg_s": 1.0,
+    "protocol": null,
+    "stream_raw": false,
+    "serial": "/dev/ttyUSB0",
+    "serial_baud": 115200,
+    "headless": false,
+    "stream": 8000
+  },
+  "camera_locked": {
+    "AeEnable": false,
+    "AwbEnable": false,
+    "ExposureTime": 3998,
+    "AnalogueGain": 8.0,
+    "ColourGains": [
+      2.4503705501556396,
+      2.18257737159729
+    ]
+  },
+  "csv": "cal2_20261211_130032.csv",
+  "wind_model_K": 18.236,
+  "K_used": 7.4,
+  "vdas_correction": {
+    "off_cal": 4.05,
+    "rho": 1.21,
+    "set": [
+      [
+        120.81,
+        0.0
+      ]
+    ]
+  },
+  "uncertainty_model": {
+    "floor": 0.17,
+    "window_gain": 0.75,
+    "vdas_quant": "1 Pa"
+  },
+  "recording": "cal2_20261211_130032.avi",
+  "zero_line_deg": 2.410984172884531,
+  "base_y_px": null,
+  "zero_frames": 199,
+  "zero_sd_deg": 0.0166,
+  "logger_started_t": 140.65,
+  "summary": {
+    "ended": "2026-12-11T13:06:52.174040+00:00",
+    "frames": 31495,
+    "duration_s": 377.12,
+    "fps": 83.5,
+    "max_frame_gap_s": 0.433,
+    "line_seen_pct": 100.0,
+    "ball_seen_pct": 0.0,
+    "serial_lines_sent": 75447,
+    "frames_recorded": 31495,
+    "frames_dropped": 0,
+    "record_error": null
+  }
+}

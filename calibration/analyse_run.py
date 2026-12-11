@@ -29,6 +29,22 @@ def load(run_dir):
     V = list(csv.DictReader(open(vd[0])))
     ve = np.array([float(r["timestamp_epoch"]) for r in V])
     vv = np.array([float(r["value_raw_mps"]) for r in V])
+    # Put the Pi's rows on the LAPTOP clock (the one the logger scores on): the Pi streamed sent_1
+    # and the logger stamped the same numbers on arrival (_student.csv), so slide one onto the other.
+    # Pi and laptop clocks can differ by >1 s even with NTP (cal2: 1.26 s).
+    st = glob.glob(os.path.join(run_dir, "*_student.csv"))
+    sent = col("sent_1")
+    if st and np.isfinite(sent).sum() > 100:
+        S = list(csv.DictReader(open(st[0])))
+        se = np.array([float(r["timestamp_epoch"]) for r in S])
+        sv = np.array([float(r["value_raw_mps"]) for r in S])
+        ok = np.isfinite(P["epoch"]) & np.isfinite(sent)
+        grid = np.arange(se[0] + 5, se[-1] - 5, 0.05)
+        cost = lambda d: np.mean((np.interp(grid, P["epoch"][ok] + d, sent[ok]) - np.interp(grid, se, sv)) ** 2)
+        coarse = min(np.arange(-10, 10, 0.05), key=cost)
+        d = min(np.arange(coarse - 0.05, coarse + 0.05, 0.002), key=cost)
+        print(f"clock: Pi rows shifted {d:+.3f} s onto the laptop clock (match residual {cost(d):.2e})")
+        P["epoch"] = P["epoch"] + d
     return P, ve, vv, os.path.basename(pi[0])
 
 
