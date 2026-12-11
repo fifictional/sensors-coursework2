@@ -10,5 +10,6 @@
 cd "$(dirname "$0")" || exit 1
 HEADLESS=""
 if [ -z "$DISPLAY" ] && [ -z "$WAYLAND_DISPLAY" ]; then HEADLESS="--headless"; fi
+export LIBCAMERA_LOG_LEVELS="*:ERROR"   # hide the camera start-up INFO lines
 exec python3 collect_data.py --top-id 4 --bottom-id 3 --base-id 5 --exposure-us 4000 --gain 8 \
   --serial /dev/ttyUSB0 --stream 8000 $HEADLESS "$@"

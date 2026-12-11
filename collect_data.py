@@ -38,6 +38,7 @@ Calibration runs (recommended):
     python3 collect_data.py ... --protocol cal --stream-raw --name cal1
   --protocol cal|cal2|dyn|low  prints which fan speed to set and when (set the knob using the
                                logger's tunnel reading), and labels every row with the step.
+                               It starts when you type  go  (after zeroing, vdas and Start Logging).
   --stream-raw                 sends 'angle_deg,ball_height_px' to the logger instead of a speed,
                                so the raw data is also in the logger's _student.csv on the laptop
                                (on the laptop's clock). Needs logger 1.1.0. Not for the assessment!
@@ -167,6 +168,18 @@ class FrameRecorder:
             self.writer.release()
 
 
+def guide(title, lines):
+    """A short boxed instruction block in the terminal (printed once per stage, never repeated)."""
+    print("\n" + "=" * 70 + f"\n  {title}\n" + "-" * 70)
+    for ln in lines:
+        print("  " + ln)
+    print("=" * 70, flush=True)
+
+
+COMMANDS_HELP = ("commands (type + Enter):  vdas <offset>  |  vdas none  |  z = re-zero (fan off)  |  "
+                 "q = stop  |  anything else = a note")
+
+
 def run(cmd):
     try:
         return subprocess.run(cmd, capture_output=True, text=True, timeout=3).stdout.strip() or None
@@ -212,7 +225,6 @@ def start_mjpeg(port, shared):
 
     server = ThreadingHTTPServer(("0.0.0.0", port), Handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
-    print(f"camera view: http://{socket.gethostname()}.local:{port}/")
     return server
 
 
@@ -275,7 +287,6 @@ def main():
         tb.YELLOW_RANGES = [(tuple(v[:3]), tuple(v[3:]))]
     else:
         tb.YELLOW_RANGES = BALL_COLOURS[args.ball_colour]
-    print("ball HSV range:", tb.YELLOW_RANGES)
     os.makedirs(args.out_dir, exist_ok=True)
     stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
     base = os.path.join(args.out_dir, f"{args.name}_{stamp}")
@@ -286,7 +297,6 @@ def main():
     camera = None
     if src.cam is not None and not args.no_lock:
         camera = lock_camera(src.cam)
-        print("camera locked:", camera)
 
     # ---- serial stream to the Wind Tunnel Logger (speed,uncertainty @ 200 Hz)
     stop = threading.Event()
@@ -314,7 +324,6 @@ def main():
         threading.Thread(target=sender, daemon=True).start()
         fmt = (f"angle_deg,{'ball_pct' if args.tube_top_id is not None else 'ball_height_px'} "
                "(RAW - calibration only)") if args.stream_raw else "speed,uncertainty"
-        print(f"streaming '{fmt}' to {args.serial} @ {args.serial_baud} baud, 200 Hz")
 
     # ---- terminal commands (works over SSH)
     commands = []
@@ -346,11 +355,11 @@ def main():
     recorder = None
     if args.record:
         free_gb = shutil.disk_usage(args.out_dir).free / 1e9
-        print(f"recording raw frames: {free_gb:.1f} GB free on the Pi (~1 GB per 3 min at 640x480/60 fps)")
         if free_gb < 2:
             print("WARNING: less than 2 GB free - delete old runs/*.avi first")
         recorder = FrameRecorder(base, args.record_fps, (args.width, args.height), args.record_quality)
-        print(f"  -> {recorder.path}" + ("  (OpenCV MJPG writer unavailable: JPEG files)" if recorder.dir else ""))
+        if recorder.dir:
+            print("note: OpenCV's video writer is unavailable - saving JPEG files instead")
         meta["recording"] = recorder.path and os.path.basename(recorder.path)
 
     log_f = open(csv_path, "w", newline="")
@@ -368,6 +377,7 @@ def main():
     typed = None                    # a note typed during the current protocol step
     proto = PROTOCOLS.get(args.protocol) if args.protocol else None
     proto_t0, proto_step, proto_done = None, -1, False
+    guided_zero = False             # the post-zero instructions are printed once
     history = []                    # (t, angle) for the streamed speed
     vdas_off = args.vdas_offset     # logger's tunnel offset this session (None = no correction)
     speed_unc = None                # streamed speed before the offset correction
@@ -377,9 +387,12 @@ def main():
     last_print = last_flush = time.monotonic()
     last_view = 0.0                 # the window / MJPEG view is redrawn at most VIEW_HZ
 
-    print(f"logging to {csv_path}")
+    print(f"run: {os.path.basename(base)}" + ("  (+ video)" if recorder else "")
+          + ("" if ser else "  - NO SERIAL (--serial not given)"))
     if zeroing_until is not None:
-        print(f"zeroing for {args.zero_s:g} s - fan OFF, pendulum still, ball resting")
+        guide("1. ZEROING - fan OFF, pendulum still", [
+            "Logger: ground truth 'Wind tunnel', let it zero, NOTE THE TUNNEL OFFSET.",
+        ])
     try:
         while True:
             t, frame, epoch = src.read()
@@ -435,7 +448,7 @@ def main():
                     and line_sd <= args.zero_max_sd)
                 if t >= zeroing_until and not line_ok:
                     if t >= zero_warn_t:
-                        zero_warn_t = t + 2.0
+                        zero_warn_t = t + 5.0
                         why = [f"{name} tag (id {tid}) NOT SEEN" for name, tid, g in
                                (("top", args.top_id, top), ("bottom", args.bottom_id, bot)) if g is None]
                         if not why and (len(line_vals) < ZERO_MIN_FRAMES
@@ -454,21 +467,25 @@ def main():
                         base_y = float(statistics.median(zero_buf["ball"]))
                     meta["zero_line_deg"], meta["base_y_px"] = zero_line, base_y
                     meta["zero_frames"], meta["zero_sd_deg"] = len(line_vals), round(line_sd, 4)
-                    print(f"zeroed: rest angle {zero_line:+.3f} deg ({len(line_vals)} frames, "
-                          f"sd {line_sd:.3f} deg, took {t - zero_t0:.1f} s), "
-                          f"ball base y {base_y} ({len(zero_buf['ball'])} frames)")
                     if not zero_buf["ball"] and args.base_y is None and args.base_id is None:
                         base_y = float(frame.shape[0])      # fallback: bottom edge of the image
                         meta["base_y_px"] = base_y
-                        print(f"  WARNING: no ball seen while zeroing - heights are now measured from the "
-                              f"BOTTOM OF THE IMAGE (y={base_y:.0f}); ball_y is logged raw either way")
                     zeroing_until, zero_buf = None, {"line": [], "ball": []}
                     history.clear()
-                    if proto and proto_t0 is None:
-                        proto_t0 = t
-                        total = sum(d for _, d in proto)
-                        print(f"\n>>> press START LOGGING in the logger now. Protocol '{args.protocol}': "
-                              f"{len(proto)} steps, {total // 60:.0f} min {total % 60:.0f} s")
+                    if not guided_zero:
+                        guided_zero = True
+                        steps = [f"rest angle {zero_line:+.2f} deg, sd {line_sd:.3f}. sent= should be ~0 (else z).",
+                                 "2. type  vdas <tunnel offset>  + Enter   e.g.  vdas 3.62",
+                                 "3. Logger: Connect COM17, START LOGGING."]
+                        if proto:
+                            total = sum(d for _, d in proto)
+                            steps += [f"4. type  go  + Enter to start protocol '{args.protocol}' "
+                                      f"({total // 60:.0f} min {total % 60:.0f} s)."]
+                        else:
+                            steps += ["4. Run your speeds. End: fan OFF ~20 s, logger STOP & SAVE, then q."]
+                        guide("ZEROED", steps)
+                    else:
+                        print(f"re-zeroed: rest angle {zero_line:+.2f} deg", flush=True)
 
             # -------- angle (line, or one tag's rotation as a fallback)
             if raw_line is not None:
@@ -530,6 +547,8 @@ def main():
 
             # -------- guided protocol
             step_s = ""
+            if proto and proto_t0 is None and zeroing_until is None:
+                step_s = " type go to start the protocol"
             if proto_t0 is not None and not proto_done:
                 el, i = t - proto_t0, 0
                 while i < len(proto) and el >= proto[i][1]:
@@ -537,7 +556,9 @@ def main():
                     i += 1
                 if i >= len(proto):
                     proto_done, note = True, "done"
-                    print("\n>>> PROTOCOL DONE: fan OFF, press STOP & SAVE in the logger, then type q\n")
+                    guide("PROTOCOL DONE", ["Fan OFF (if not already).",
+                                            "LOGGER: STOP & SAVE.",
+                                            "Then press q in the window (or type q + Enter)."])
                 else:
                     if i != proto_step:
                         proto_step, typed = i, None
@@ -563,11 +584,18 @@ def main():
                     if vdas_off is None:
                         print("vdas correction OFF")
                     else:
-                        print(f"vdas offset {vdas_off:g} Pa (cal1 {wind_model.OFF_CAL:g}): shift "
-                              f"{wind_model.OFF_CAL - vdas_off:+.2f} Pa, fan-off reading "
-                              f"{wind_model.vdas_rest_speed(vdas_off, args.vdas_rho):.2f} m/s; "
-                              f"2 m/s -> {wind_model.vdas_adjust(2.0, vdas_off, rho=args.vdas_rho):.2f}, "
-                              f"10 -> {wind_model.vdas_adjust(10.0, vdas_off, rho=args.vdas_rho):.2f}")
+                        print(f"vdas {vdas_off:g} OK: rest now {wind_model.vdas_rest_speed(vdas_off, args.vdas_rho):.2f}"
+                              f" m/s, 2 m/s -> {wind_model.vdas_adjust(2.0, vdas_off, rho=args.vdas_rho):.2f}",
+                              flush=True)
+                    continue
+                if cmd.lower() == "go" and proto and proto_t0 is None:
+                    if zeroing_until is not None:
+                        print("not zeroed yet - wait for ZEROED, then type go", flush=True)
+                        continue
+                    if vdas_off is None:
+                        print("note: no vdas offset set (type  vdas <offset>  any time; it's logged)", flush=True)
+                    proto_t0 = t
+                    print(f"protocol '{args.protocol}' started", flush=True)
                     continue
                 if cmd == "z":
                     zeroing_until, zero_t0 = t + args.zero_s, t
@@ -578,7 +606,7 @@ def main():
                     print(f"comment '{cmd}' added to this step")
                 elif cmd:
                     note = cmd
-                    print(f"note: '{note}' from t={t:.1f}s")
+                    print(f"note '{note}'", flush=True)
 
             # -------- log
             def f(x, p=3):
@@ -690,7 +718,10 @@ def main():
         meta.setdefault("base_y_px", base_y)
         with open(meta_path, "w") as fh:
             json.dump(meta, fh, indent=2, default=str)
-        print(f"wrote {csv_path}\n      {meta_path}\n{json.dumps(meta['summary'])}")
+        s = meta["summary"]
+        rate = f"{s['serial_lines_sent'] / dur:.0f} Hz" if ser and dur > 0 else "no serial"
+        rec = f", video {s['frames_recorded']} frames / {s['frames_dropped']} dropped" if recorder else ""
+        print(f"\nSAVED {os.path.basename(base)}: {dur:.0f} s, {rate}, tags seen {s['line_seen_pct']}%{rec}")
         if not args.headless:
             cv2.destroyAllWindows()
 
