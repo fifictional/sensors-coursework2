@@ -380,7 +380,7 @@ def main():
     guided_zero = False             # the post-zero instructions are printed once
     # step-by-step guide in the terminal: zero -> offset -> logger -> run (the rig streams and logs
     # throughout; the guide only decides which ONE instruction is shown)
-    step = "zero" if zeroing_until is not None else "offset"
+    step = "zero" if zeroing_until is not None else "logger"
 
     def set_vdas(val, t):
         nonlocal vdas_off
@@ -404,7 +404,7 @@ def main():
                 "Read the TUNNEL OFFSET in the logger (it zeroes with the fan off).",
                 "Type the number + Enter, e.g.  3.62     (or  skip  + Enter)"])
         elif name == "logger":
-            guide("STEP 3 of 4 - LOGGER", [
+            guide("STEP 2 of 3 - LOGGER", [
                 "In the logger: Connect COM17, then press START LOGGING.",
                 "Then press Enter here."])
         elif name == "run":
@@ -415,7 +415,7 @@ def main():
                 total = sum(d for _, d in proto)
                 lines[0] = (f"Type  go  + Enter to start protocol '{args.protocol}' "
                             f"({total // 60:.0f} min {total % 60:.0f} s), then follow its steps.")
-            guide("STEP 4 of 4 - RUN", lines)
+            guide("STEP 3 of 3 - RUN", lines)
     history = []                    # (t, angle) for the streamed speed
     vdas_off = args.vdas_offset     # logger's tunnel offset this session (None = no correction)
     speed_unc = None                # streamed speed before the offset correction
@@ -428,7 +428,7 @@ def main():
     print(f"run: {os.path.basename(base)}" + ("  (+ video)" if recorder else "")
           + ("" if ser else "  - NO SERIAL (--serial not given)"))
     if zeroing_until is not None:
-        guide("STEP 1 of 4 - ZERO (automatic)", [
+        guide("STEP 1 of 3 - ZERO (automatic)", [
             "Fan OFF, pendulum hanging still, hands off. Wait here.",
             "Meanwhile in the logger: ground truth 'Wind tunnel', enter pressure/temperature/team."])
     else:
@@ -517,7 +517,7 @@ def main():
                         print(f"zeroed OK (rest angle {zero_line:+.2f} deg). Window sent= should be ~0; "
                               f"if not, type z + Enter.", flush=True)
                         if step == "zero":
-                            step = "offset" if vdas_off is None else "logger"
+                            step = "logger"     # the offset step is retired (see wind_model OFF_CAL note)
                             show_step(step)
                     else:
                         print(f"re-zeroed: rest angle {zero_line:+.2f} deg", flush=True)
@@ -609,7 +609,7 @@ def main():
                 if cmd == "q":
                     raise KeyboardInterrupt
                 if step == "zero" and cmd and cmd != "z" and not cmd.lower().startswith("vdas"):
-                    print("still zeroing - wait for step 2", flush=True)
+                    print("still zeroing - wait for it", flush=True)
                     continue
                 if step == "offset" and cmd != "z" and not cmd.lower().startswith("vdas"):
                     if not cmd or not set_vdas(cmd, t):

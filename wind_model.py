@@ -65,7 +65,10 @@ RHO_REF = 1.20            # kg/m^3, for the reference's Pa -> m/s step
 # cal1's reference, so at another session the speed is moved by the change in offset, read off the
 # logger before the run (Pi command 'vdas <offset>' or --vdas-offset):
 #   v' = sqrt(max(v^2 - 2 (OFF_CAL - off_now)/rho, 0)),  then  v' >= VDAS fan-off reading
-# Same form as CW1's post-hoc fix (MSE 0.169 -> 0.119). UNVALIDATED for CW2 until a 2nd session.
+# Same form as CW1's post-hoc fix (MSE 0.169 -> 0.119).
+# WRONG AS IT STANDS (cal2, 2026-12-11): the logger subtracts its own offset each session, so whole-Pa
+# offset changes cancel by themselves. cal2 had offset 0.00; typing 0 shifted 4.05 Pa and gave MSE
+# 0.41 vs 0.12 without. Retired from the run guide; don't use 'vdas' until it's re-derived.
 OFF_CAL = 4.05            # Pa, logger tunnel offset during cal1 (pa_raw - pa_corrected in _vdas.csv)
 RHO_VDAS = 1.21           # kg/m^3, the logger's density in cal1 (2|pa_corrected|/v^2 = 1.208)
 
