@@ -23,6 +23,10 @@ Usage (on the Pi, over SSH, fan OFF when it starts):
     --name cal1        files: runs/cal1_<date>_<time>.csv  and  ..._meta.json
     --stream 8000      watch the annotated camera view at http://<pi>:8000/ (to aim the camera)
     --video clip.mp4   process a recorded video instead (laptop test; no epoch, no camera lock)
+    --record           ALSO save every raw camera frame (unannotated) to runs/<name>_<date>_<time>.avi
+                       (MJPG, --record-quality 95). The CSV's 'frame' column is the frame's index in that
+                       video (blank if the frame was dropped because the SD card fell behind), so each
+                       frame keeps its exact 't'/'epoch'. ~60 fps x ~60-90 kB = ~4-6 MB/s: ~1 GB per 3 min.
 
 At the start the fan must be OFF: the script takes the median pendulum line angle and the
 ball's resting y as the zero / base. It needs --zero-s seconds (default 3) in which BOTH pendulum
@@ -51,6 +55,8 @@ import csv
 import datetime
 import json
 import os
+import queue
+import shutil
 import socket
 import statistics
 import subprocess
@@ -94,8 +100,66 @@ HEADER = [
     "bot_id", "bot_x", "bot_y", "bot_rot_deg", "bot_px",
     "ball_x", "ball_y", "ball_r", "ball_height_px", "ball_height_mm",
     "sent_1", "sent_2", "base_tag_x", "base_tag_y", "base_tag_px",
-    "tube_top_x", "tube_top_y", "tube_top_px", "ball_pct", "note",
+    "tube_top_x", "tube_top_y", "tube_top_px", "ball_pct", "note", "frame",
 ]
+
+
+class FrameRecorder:
+    """Saves raw frames in a background thread so the detection loop (and the 200 Hz stream) never
+    waits on the SD card. Index i in the file = the i-th frame accepted by add(); add() returns that
+    index, or None if the queue was full and the frame was dropped. MJPG .avi needs no ffmpeg; if
+    OpenCV can't open it, falls back to one JPEG per frame in a folder (<base>_frames/000000.jpg)."""
+
+    def __init__(self, base, fps, size, quality):
+        self.path = base + ".avi"
+        self.writer = cv2.VideoWriter(self.path, cv2.VideoWriter_fourcc(*"MJPG"), fps, size)
+        self.dir = None
+        if self.writer.isOpened():
+            self.writer.set(cv2.VIDEOWRITER_PROP_QUALITY, quality)
+        else:
+            self.writer = None
+            self.dir = self.path = base + "_frames"
+            os.makedirs(self.dir, exist_ok=True)
+        self.quality = quality
+        self.q = queue.Queue(maxsize=240)       # ~4 s of frames at 60 fps
+        self.accepted = self.written = self.dropped = 0
+        self.error = None
+        self.thread = threading.Thread(target=self._work, daemon=True)
+        self.thread.start()
+
+    def _work(self):
+        while True:
+            item = self.q.get()
+            if item is None:
+                break
+            i, frame = item
+            try:
+                if self.writer is not None:
+                    self.writer.write(frame)
+                else:
+                    cv2.imwrite(os.path.join(self.dir, f"{i:06d}.jpg"), frame,
+                                [cv2.IMWRITE_JPEG_QUALITY, self.quality])
+                self.written += 1
+            except Exception as e:              # disk full etc.: keep the run (CSV + stream) going
+                self.error = str(e)
+
+    def add(self, frame):
+        if self.error:
+            self.dropped += 1
+            return None
+        try:
+            self.q.put_nowait((self.accepted, frame))
+        except queue.Full:
+            self.dropped += 1
+            return None
+        self.accepted += 1
+        return self.accepted - 1
+
+    def close(self):
+        self.q.put(None)
+        self.thread.join(timeout=60)
+        if self.writer is not None:
+            self.writer.release()
 
 
 def run(cmd):
@@ -156,6 +220,11 @@ def main():
     ap.add_argument("--bottom-id", type=int, help="ID of the tag on the bob")
     ap.add_argument("--tag-size-mm", type=float, default=30.0, help="black square edge, mm")
     ap.add_argument("--video", help="process a video file instead of the camera")
+    ap.add_argument("--record", action="store_true",
+                    help="also save every raw camera frame to <run>.avi (MJPG); CSV column 'frame' = index")
+    ap.add_argument("--record-quality", type=int, default=95, help="JPEG quality of recorded frames")
+    ap.add_argument("--record-fps", type=float, default=60.0,
+                    help="frame rate written in the .avi header (playback only; real times are in the CSV)")
     ap.add_argument("--width", type=int, default=640)
     ap.add_argument("--height", type=int, default=480)
     ap.add_argument("--exposure-us", type=int, help="fixed exposure time in microseconds")
@@ -262,6 +331,16 @@ def main():
     if meta["ntp_synchronized"] not in (None, "yes"):
         print("WARNING: the Pi's clock is not NTP-synchronised - run  sudo timedatectl set-ntp true")
 
+    recorder = None
+    if args.record:
+        free_gb = shutil.disk_usage(args.out_dir).free / 1e9
+        print(f"recording raw frames: {free_gb:.1f} GB free on the Pi (~1 GB per 3 min at 640x480/60 fps)")
+        if free_gb < 2:
+            print("WARNING: less than 2 GB free - delete old runs/*.avi first")
+        recorder = FrameRecorder(base, args.record_fps, (args.width, args.height), args.record_quality)
+        print(f"  -> {recorder.path}" + ("  (OpenCV MJPG writer unavailable: JPEG files)" if recorder.dir else ""))
+        meta["recording"] = recorder.path and os.path.basename(recorder.path)
+
     log_f = open(csv_path, "w", newline="")
     log = csv.writer(log_f)
     log.writerow(HEADER)
@@ -293,6 +372,7 @@ def main():
                 break
             if zeroing_until == 0.0:
                 zeroing_until, zero_t0 = t + args.zero_s, t
+            frame_idx = recorder.add(frame) if recorder is not None else None
             n_frames += 1
             if t_last is not None:
                 max_gap = max(max_gap, t - t_last)
@@ -479,6 +559,7 @@ def main():
                     if ttag else ["", "", ""])
             row += [f(ball_pct, 2)]
             row += ["zeroing" if zeroing_until is not None else note]
+            row += ["" if frame_idx is None else frame_idx]
             log.writerow(row)
 
             now = time.monotonic()
@@ -497,6 +578,9 @@ def main():
                    f"fps={fps:.0f}" + (" ZEROING" if zeroing_until is not None else f" [{note}{step_s}]"))
             if args.headless and now - last_print > 1.0:
                 ok = f" serial={sent_lines[0]}" if ser else ""
+                if recorder is not None:
+                    ok += (f" rec={recorder.written} drop={recorder.dropped} q={recorder.q.qsize()}"
+                           + (f" REC ERROR: {recorder.error}" if recorder.error else ""))
                 print(msg + f" seen: line {100 * n_line / n_frames:.0f}% ball {100 * n_ball / n_frames:.0f}%{ok}")
                 last_print = now
             if args.headless and not args.stream:
@@ -530,6 +614,9 @@ def main():
     finally:
         stop.set()
         src.close()
+        if recorder is not None:
+            print(f"finishing the recording ({recorder.q.qsize()} frames queued)...")
+            recorder.close()
         if ser is not None:
             ser.close()
         if server is not None:
@@ -545,6 +632,9 @@ def main():
             "ball_seen_pct": round(100 * n_ball / n_frames, 1) if n_frames else 0,
             "serial_lines_sent": sent_lines[0] if ser else None,
         }
+        if recorder is not None:
+            meta["summary"].update({"frames_recorded": recorder.written, "frames_dropped": recorder.dropped,
+                                    "record_error": recorder.error})
         meta.setdefault("zero_line_deg", zero_line)
         meta.setdefault("base_y_px", base_y)
         with open(meta_path, "w") as fh:
