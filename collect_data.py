@@ -341,16 +341,31 @@ def main():
         ser.write(b"# collect_data.py started\n")
 
         def sender():
-            start, n = time.monotonic(), 0
+            # a write error (USB hiccup, cable knocked) must not end the stream: reopen and carry on
+            start, n, failing = time.monotonic(), 0, False
             while not stop.is_set():
                 speed, unc = latest[0]
                 try:
+                    if not ser.is_open:
+                        ser.open()
                     ser.write(f"{speed:.3f},{unc:.3f}\n".encode())
+                    if failing:
+                        print("serial OK again", flush=True)
+                        failing = False
                 except Exception as e:
-                    print("serial write failed:", e)
-                    break
+                    if not failing:
+                        print(f"SERIAL WRITE FAILED ({e}) - retrying every 0.5 s; check the USB cable",
+                              flush=True)
+                        failing = True
+                    try:
+                        ser.close()
+                    except Exception:
+                        pass
+                    time.sleep(0.5)
+                    start, n = time.monotonic(), 0
+                    continue
                 n += 1
-                sent_lines[0] = n
+                sent_lines[0] += 1
                 time.sleep(max(0.0, start + n / 200.0 - time.monotonic()))
 
         threading.Thread(target=sender, daemon=True).start()
@@ -522,7 +537,7 @@ def main():
                 if ball is not None:
                     zero_buf["ball"].append(ball[1])
                 for g in tags.values():
-                    zero_rot[g["id"]] = g["rot"]
+                    zero_buf.setdefault("rot", {}).setdefault(g["id"], []).append(g["rot"])
                 # the pendulum zero uses only the last --zero-s seconds, and waits until they are good
                 zero_buf["line"] = [(tz, a) for tz, a in zero_buf["line"] if tz >= t - args.zero_s]
                 line_vals = [a for _, a in zero_buf["line"]]
@@ -553,6 +568,7 @@ def main():
                     meta["zero_line_deg"], meta["base_y_px"] = zero_line, base_y
                     meta["zero_frames"], meta["zero_sd_deg"] = len(line_vals), round(line_sd, 4)
                     zero_aspect = statistics.median(zero_buf["aspect"]) if zero_buf.get("aspect") else None
+                    zero_rot.update({i: statistics.median(r) for i, r in zero_buf.get("rot", {}).items()})
                     if zero_buf.get("pairs"):
                         rect_H, zero_rect = rest_homography(zero_buf["pairs"])
                         meta.setdefault("rect_H", []).append([round(t, 2), rect_H.tolist()])
