@@ -108,8 +108,34 @@ HEADER = [
     "ball_x", "ball_y", "ball_r", "ball_height_px", "ball_height_mm",
     "sent_1", "sent_2", "base_tag_x", "base_tag_y", "base_tag_px",
     "tube_top_x", "tube_top_y", "tube_top_px", "ball_pct", "note", "frame", "lag_ms",
-    "speed_uncorrected", "vdas_off",
+    "speed_uncorrected", "vdas_off", "top_aspect", "bot_aspect", "rect_angle_deg",
 ]
+POSE_WARN = 0.03            # pendulum-tag aspect (w/h) more than 3 % from 1 -> camera ~14 deg off square-on
+
+
+def rest_homography(pairs):
+    """From (top tag corners, bottom tag centre) frames at rest: the homography mapping the image onto
+    the swing plane (the top tag's median corners -> unit square), and the rest angle in that plane.
+    Angles measured in the plane don't depend on the camera's yaw / pitch / roll / distance, perspective
+    included, as long as the tags lie in the swing plane and the camera doesn't move after zeroing."""
+    c = np.median(np.array([p[0] for p in pairs], np.float32), axis=0)
+    H = cv2.getPerspectiveTransform(c, np.float32([[0, 0], [1, 0], [1, 1], [0, 1]]))
+    rest = statistics.median(rect_line(H, p[0].mean(axis=0), p[1]) for p in pairs)
+    return H, rest
+
+
+def rect_line(H, top_c, bot_c):
+    p = cv2.perspectiveTransform(np.array([[top_c, bot_c]], np.float32), H)[0]
+    return ad.pendulum_angle(p[0], p[1])
+
+
+def pose_text(aspect):
+    """'pose w/h 0.98 OK' / '... ~15deg off square-on'. The speed scales by sqrt(aspect)."""
+    if aspect is None or not math.isfinite(aspect):
+        return "pose --"
+    off = math.degrees(math.acos(min(aspect, 1 / aspect)))
+    bad = abs(aspect - 1) > POSE_WARN
+    return f"pose w/h {aspect:.3f}" + (f" ~{off:.0f}deg OFF SQUARE-ON" if bad else " OK")
 
 
 class FrameRecorder:
@@ -426,6 +452,8 @@ def main():
             guide("STEP 3 of 3 - RUN", lines)
     history = []                    # (t, angle) for the streamed speed
     ema = None                      # [t, angle]: exponentially smoothed angle (--ema-s)
+    aspect_view = None              # pendulum tags' w/h (camera pose check), smoothed for the window
+    rect_H, zero_rect = None, 0.0   # homography image -> swing plane (top tag's corners at rest) + its rest angle
     vdas_off = args.vdas_offset     # logger's tunnel offset this session (None = no correction)
     speed_unc = None                # streamed speed before the offset correction
     n_frames = n_line = n_ball = 0
@@ -463,7 +491,8 @@ def main():
                 for c, i in zip(corners, ids.ravel()):
                     c = c.reshape(4, 2)
                     centre, rot = ad.tag_info(c)
-                    tags[int(i)] = {"id": int(i), "c": c, "centre": centre, "rot": rot, "px": side_px(c)}
+                    tags[int(i)] = {"id": int(i), "c": c, "centre": centre, "rot": rot, "px": side_px(c),
+                                    "aspect": ad.tag_aspect(c)}
             if args.top_id is not None or args.bottom_id is not None:
                 top, bot = tags.get(args.top_id), tags.get(args.bottom_id)
             else:
@@ -476,12 +505,20 @@ def main():
             ball = tb.find_ball(tb.yellow_mask(cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)),
                                 args.min_radius, args.min_circularity)
             n_line += raw_line is not None
+            asp = [g["aspect"] for g in (top, bot) if g and math.isfinite(g["aspect"])]
+            aspect = sum(asp) / len(asp) if asp else None
+            if aspect is not None:      # smoothed for the display (one frame's corners are noisy)
+                aspect_view = aspect if aspect_view is None else aspect_view + 0.05 * (aspect - aspect_view)
             n_ball += ball is not None
 
             # -------- zeroing (fan off)
             if zeroing_until is not None:
                 if raw_line is not None:
                     zero_buf["line"].append((t, raw_line))
+                if aspect is not None:
+                    zero_buf.setdefault("aspect", []).append(aspect)
+                if top and bot:
+                    zero_buf.setdefault("pairs", []).append((top["c"], bot["centre"]))
                 if ball is not None:
                     zero_buf["ball"].append(ball[1])
                 for g in tags.values():
@@ -515,6 +552,11 @@ def main():
                         base_y = float(statistics.median(zero_buf["ball"]))
                     meta["zero_line_deg"], meta["base_y_px"] = zero_line, base_y
                     meta["zero_frames"], meta["zero_sd_deg"] = len(line_vals), round(line_sd, 4)
+                    zero_aspect = statistics.median(zero_buf["aspect"]) if zero_buf.get("aspect") else None
+                    if zero_buf.get("pairs"):
+                        rect_H, zero_rect = rest_homography(zero_buf["pairs"])
+                        meta.setdefault("rect_H", []).append([round(t, 2), rect_H.tolist()])
+                    meta.setdefault("zero_aspect", []).append([round(t, 2), zero_aspect and round(zero_aspect, 4)])
                     if not zero_buf["ball"] and args.base_y is None and args.base_id is None:
                         base_y = float(frame.shape[0])      # fallback: bottom edge of the image
                         meta["base_y_px"] = base_y
@@ -523,13 +565,20 @@ def main():
                     ema = None
                     if not guided_zero:
                         guided_zero = True
-                        print(f"zeroed OK (rest angle {zero_line:+.2f} deg). Window sent= should be ~0; "
-                              f"if not, type z + Enter.", flush=True)
+                        print(f"zeroed OK (rest angle {zero_line:+.2f} deg, {pose_text(zero_aspect)}). "
+                              f"Window sent= should be ~0; if not, type z + Enter.", flush=True)
+                        if zero_aspect is not None and abs(zero_aspect - 1) > POSE_WARN:
+                            print("  camera is not square-on to the pendulum: turn it until the window "
+                                  "says pose OK, then press z again.", flush=True)
                         if step == "zero":
                             step = "logger"     # the offset step is retired (see wind_model OFF_CAL note)
                             show_step(step)
                     else:
-                        print(f"re-zeroed: rest angle {zero_line:+.2f} deg", flush=True)
+                        print(f"re-zeroed: rest angle {zero_line:+.2f} deg, {pose_text(zero_aspect)}", flush=True)
+
+            # pose-proof angle: both centres mapped into the swing plane (logged only; K was fitted on raw)
+            rect_angle = (rect_line(rect_H, top["centre"], bot["centre"]) - zero_rect
+                          if (rect_H is not None and top and bot and zeroing_until is None) else None)
 
             # -------- angle (line, or one tag's rotation as a fallback)
             if raw_line is not None:
@@ -687,6 +736,8 @@ def main():
             row += ["zeroing" if zeroing_until is not None else "wait_z" if await_z else note]
             row += ["" if frame_idx is None else frame_idx, f(lag_ms, 1)]
             row += [f(speed_unc), "" if vdas_off is None else f"{vdas_off:g}"]
+            row += [f(top["aspect"], 4) if top else "", f(bot["aspect"], 4) if bot else ""]
+            row += [f(rect_angle)]
             log.writerow(row)
 
             now = time.monotonic()
@@ -713,7 +764,8 @@ def main():
                 if recorder is not None:
                     ok += (f" rec={recorder.written} drop={recorder.dropped} q={recorder.q.qsize()}"
                            + (f" REC ERROR: {recorder.error}" if recorder.error else ""))
-                return f"seen: line {100 * n_line / n_frames:.0f}% ball {100 * n_ball / n_frames:.0f}%{ok}"
+                return (f"seen: line {100 * n_line / n_frames:.0f}% ball {100 * n_ball / n_frames:.0f}% "
+                        f"{pose_text(aspect_view)}{ok}")
 
             # status line: in the terminal only without a window (every STATUS_S, so typing stays
             # possible); with a window it is drawn in the window instead

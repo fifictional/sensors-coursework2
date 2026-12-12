@@ -77,6 +77,18 @@ def tag_info(c):
     return centre, rotation
 
 
+def tag_aspect(c):
+    """Horizontal / vertical image scale of a square tag = cos(yaw) / cos(pitch) of the camera
+    relative to the tag's plane (1 = square-on). Independent of how the tag is rotated in the image:
+    with edge vectors e1, e2 (side s) the image map is M = [e1 e2]/s = diag(a, b) R, so
+    M M^T = diag(a^2, b^2) and a/b = |(e1x, e2x)| / |(e1y, e2y)|.
+    The pendulum line obeys tan(theta_image) = tan(theta) * aspect, so v_image = v * sqrt(aspect)."""
+    e1 = (c[1] - c[0] + c[2] - c[3]) / 2       # tag x edge (TL->TR, BL->BR)
+    e2 = (c[3] - c[0] + c[2] - c[1]) / 2       # tag y edge (TL->BL, TR->BR)
+    h, v = math.hypot(e1[0], e2[0]), math.hypot(e1[1], e2[1])
+    return h / v if v > 0 else float("nan")
+
+
 def tag_distance_mm(c, size_mm, K, dist):
     h = size_mm / 2
     obj = np.array([[-h, h, 0], [h, h, 0], [h, -h, 0], [-h, -h, 0]], np.float32)
