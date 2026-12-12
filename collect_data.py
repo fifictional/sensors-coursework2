@@ -28,7 +28,8 @@ Usage (on the Pi, over SSH, fan OFF when it starts):
                        video (blank if the frame was dropped because the SD card fell behind), so each
                        frame keeps its exact 't'/'epoch'. ~60 fps x ~60-90 kB = ~4-6 MB/s: ~1 GB per 3 min.
 
-At the start the fan must be OFF: the script takes the median pendulum line angle and the
+At the start it waits for  z  (window key, or z + Enter) so the camera can be adjusted first;
+then the fan must be OFF: the script takes the median pendulum line angle and the
 ball's resting y as the zero / base. It needs --zero-s seconds (default 3) in which BOTH pendulum
 tags are seen (>= ZERO_MIN_FRAMES frames over >= 1 s) and the angle is still (sd <= --zero-max-sd); until
 then it keeps zeroing and says why (tag not seen / pendulum moving). Raw values are logged too,
@@ -57,6 +58,7 @@ import argparse
 import csv
 import datetime
 import json
+import math
 import os
 import queue
 import shutil
@@ -270,7 +272,11 @@ def main():
                          "shifts the streamed speed from cal1's offset to this one")
     ap.add_argument("--vdas-rho", type=float, default=wind_model.RHO_VDAS,
                     help="air density the logger uses (from the pressure/temperature typed in it)")
-    ap.add_argument("--avg-s", type=float, default=1.0, help="averaging window of the streamed speed")
+    ap.add_argument("--avg-s", type=float, default=1.0,
+                    help="window for the speed spread (uncertainty), and for the speed itself if --ema-s 0")
+    ap.add_argument("--ema-s", type=float, default=0.3,
+                    help="streamed speed = K*sqrt(tan(EMA of the angle)), time constant in s "
+                         "(0 = old --avg-s mean; 0.3 s won the blocked CV, see calibration/refit_cv.py)")
     ap.add_argument("--protocol", choices=PROTOCOLS.keys(),
                     help="guided fan profile: tells you what to set and when, labels each step")
     ap.add_argument("--stream-raw", action="store_true",
@@ -369,7 +375,9 @@ def main():
     zero_line = args.zero_angle if args.zero_angle is not None else 0.0
     base_y = args.base_y
     last_btag = last_ttag = None
-    zeroing_until = None if (args.zero_angle is not None and args.base_y is not None) else 0.0
+    # the first zero waits for  z  (window key or z + Enter), so the camera can be adjusted first
+    await_z = not (args.zero_angle is not None and args.base_y is not None)
+    zeroing_until = None
     zero_buf = {"line": [], "ball": []}
     zero_rot = {}
     zero_t0 = zero_warn_t = 0.0     # when the current zeroing started / next 'still zeroing' message
@@ -380,7 +388,7 @@ def main():
     guided_zero = False             # the post-zero instructions are printed once
     # step-by-step guide in the terminal: zero -> offset -> logger -> run (the rig streams and logs
     # throughout; the guide only decides which ONE instruction is shown)
-    step = "zero" if zeroing_until is not None else "logger"
+    step = "zero" if await_z else "logger"
 
     def set_vdas(val, t):
         nonlocal vdas_off
@@ -417,6 +425,7 @@ def main():
                             f"({total // 60:.0f} min {total % 60:.0f} s), then follow its steps.")
             guide("STEP 3 of 3 - RUN", lines)
     history = []                    # (t, angle) for the streamed speed
+    ema = None                      # [t, angle]: exponentially smoothed angle (--ema-s)
     vdas_off = args.vdas_offset     # logger's tunnel offset this session (None = no correction)
     speed_unc = None                # streamed speed before the offset correction
     n_frames = n_line = n_ball = 0
@@ -427,10 +436,11 @@ def main():
 
     print(f"run: {os.path.basename(base)}" + ("  (+ video)" if recorder else "")
           + ("" if ser else "  - NO SERIAL (--serial not given)"))
-    if zeroing_until is not None:
-        guide("STEP 1 of 3 - ZERO (automatic)", [
-            "Fan OFF, pendulum hanging still, hands off. Wait here.",
-            "Meanwhile in the logger: ground truth 'Wind tunnel', enter pressure/temperature/team."])
+    if await_z:
+        guide("STEP 1 of 3 - ZERO", [
+            "Adjust the camera until both pendulum tags are boxed in the window.",
+            "Then fan OFF, pendulum hanging still, hands off:",
+            "press  z  in the window (or type z + Enter) to start zeroing."])
     else:
         show_step(step)
     try:
@@ -438,8 +448,6 @@ def main():
             t, frame, epoch = src.read()
             if frame is None:
                 break
-            if zeroing_until == 0.0:
-                zeroing_until, zero_t0 = t + args.zero_s, t
             frame_idx = recorder.add(frame) if recorder is not None else None
             n_frames += 1
             if t_last is not None:
@@ -512,6 +520,7 @@ def main():
                         meta["base_y_px"] = base_y
                     zeroing_until, zero_buf = None, {"line": [], "ball": []}
                     history.clear()
+                    ema = None
                     if not guided_zero:
                         guided_zero = True
                         print(f"zeroed OK (rest angle {zero_line:+.2f} deg). Window sent= should be ~0; "
@@ -555,13 +564,19 @@ def main():
                     ball_pct = 100.0 * float(np.subtract(ball[:2], ref["centre"]) @ ax) / L2
 
             # -------- streamed speed (pendulum only; K_CALIBRATED unless --k)
-            if angle is not None and zeroing_until is None:
+            if angle is not None and zeroing_until is None and not await_z:
                 history.append((t, angle))
+                if ema is None:
+                    ema = [t, angle]
+                elif args.ema_s > 0:     # same update as refit_cv.ema: y += (1 - e^(-dt/tau)) (x - y)
+                    ema[1] += (1.0 - math.exp(-(t - ema[0]) / args.ema_s)) * (angle - ema[1])
+                    ema[0] = t
             while history and history[0][0] < t - args.avg_s:
                 history.pop(0)
             if history and not args.stream_raw:
                 speeds = [w for w in (wind_model.wind_speed(a, args.k) for _, a in history) if w is not None]
-                avg = wind_model.wind_speed(sum(a for _, a in history) / len(history), args.k)
+                ang_f = ema[1] if (args.ema_s > 0 and ema is not None) else sum(a for _, a in history) / len(history)
+                avg = wind_model.wind_speed(ang_f, args.k)
                 if avg is not None:
                     wsd = float(np.std(speeds, ddof=1)) if len(speeds) >= 2 else 0.0
                     speed_unc = avg
@@ -582,7 +597,7 @@ def main():
 
             # -------- guided protocol
             step_s = ""
-            if proto and proto_t0 is None and zeroing_until is None:
+            if proto and proto_t0 is None and zeroing_until is None and not await_z:
                 step_s = " type go to start the protocol"
             if proto_t0 is not None and not proto_done:
                 el, i = t - proto_t0, 0
@@ -609,7 +624,8 @@ def main():
                 if cmd == "q":
                     raise KeyboardInterrupt
                 if step == "zero" and cmd and cmd != "z" and not cmd.lower().startswith("vdas"):
-                    print("still zeroing - wait for it", flush=True)
+                    print("press z first (in the window, or z + Enter) to zero" if await_z
+                          else "still zeroing - wait for it", flush=True)
                     continue
                 if step == "offset" and cmd != "z" and not cmd.lower().startswith("vdas"):
                     if not cmd or not set_vdas(cmd, t):
@@ -632,7 +648,7 @@ def main():
                         show_step(step)
                     continue
                 if cmd.lower() == "go" and proto and proto_t0 is None:
-                    if zeroing_until is not None:
+                    if zeroing_until is not None or await_z:
                         print("not zeroed yet - wait for ZEROED, then type go", flush=True)
                         continue
                     if vdas_off is None:
@@ -643,7 +659,9 @@ def main():
                 if cmd == "z":
                     zeroing_until, zero_t0 = t + args.zero_s, t
                     zero_buf = {"line": [], "ball": []}
-                    print(f"re-zeroing for {args.zero_s:g} s - fan OFF")
+                    print(f"{'zeroing' if await_z else 're-zeroing'} for {args.zero_s:g} s - fan OFF, "
+                          f"hands off", flush=True)
+                    await_z = False
                 elif cmd and proto_t0 is not None and not proto_done:
                     typed = cmd
                     print(f"comment '{cmd}' added to this step")
@@ -666,7 +684,7 @@ def main():
             row += ([f(ttag["centre"][0], 2), f(ttag["centre"][1], 2), f(ttag["px"], 2)]
                     if ttag else ["", "", ""])
             row += [f(ball_pct, 2)]
-            row += ["zeroing" if zeroing_until is not None else note]
+            row += ["zeroing" if zeroing_until is not None else "wait_z" if await_z else note]
             row += ["" if frame_idx is None else frame_idx, f(lag_ms, 1)]
             row += [f(speed_unc), "" if vdas_off is None else f"{vdas_off:g}"]
             log.writerow(row)
@@ -684,7 +702,8 @@ def main():
             if ball_pct is not None:
                 h_s += f"/{ball_pct:.1f}%"
             msg = (f"t={t:6.1f}s angle={ang_s} ball={h_s} sent={speed:.2f}±{unc:.2f} "
-                   f"fps={fps:.0f}" + (" ZEROING" if zeroing_until is not None else f" [{note}{step_s}]"))
+                   f"fps={fps:.0f}" + (" PRESS z TO ZERO" if await_z else
+                                       " ZEROING" if zeroing_until is not None else f" [{note}{step_s}]"))
             def status():
                 ok = f" serial={sent_lines[0]}" if ser else ""
                 if lag_ms is not None:
