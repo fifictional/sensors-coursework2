@@ -89,9 +89,120 @@ def vdas_quant_sd(v):
     return 1.0 / (RHO_REF * max(v, 1.5) * math.sqrt(12))
 
 
-def speed_uncertainty(v, window_sd):
-    """Predicted standard deviation [m/s] of the streamed speed's error vs the reference."""
-    return math.sqrt(UNC_FLOOR ** 2 + vdas_quant_sd(v) ** 2 + (UNC_WINDOW_GAIN * window_sd) ** 2)
+def speed_uncertainty(v, window_sd, params=None):
+    """Predicted standard deviation [m/s] of the streamed speed's error vs the reference.
+    params = (floor, window_gain, low_c) from SIGMA; None = the cal1 fit (UNC_FLOOR, UNC_WINDOW_GAIN).
+    low_c adds (low_c / v)^2: pivot friction holds the pendulum in a band of fixed width in tan(theta),
+    which is a speed error ~ 1/v (largest at low speed)."""
+    floor, gain, low_c = params if params is not None else (UNC_FLOOR, UNC_WINDOW_GAIN, 0.0)
+    return math.sqrt(floor ** 2 + vdas_quant_sd(v) ** 2 + (gain * window_sd) ** 2
+                     + (low_c / max(v, 1.5)) ** 2)
+
+
+# ---- lookup model (run 2 option, --model lookup) ---------------------------------------------------
+# Monotone piecewise-linear speed vs x = sqrt(tan|theta|) of the EMA-filtered angle, fitted on
+# cal1 + cal2 + low1 by calibration/build_model.py (held-out MSE in its output). Above the last knot
+# it continues with slope LOOKUP_TAIL_K. It absorbs the low-speed bend that K misses (pivot friction).
+LOOKUP_X = (0.0, 0.3, 0.4, 0.5, 0.6, 0.75, 0.95, 1.2, 1.45)
+LOOKUP_V = (0.1245, 2.3774, 2.3774, 3.085, 4.4533, 5.6336, 6.9532, 8.6767, 10.8087)   # m/s at LOOKUP_X
+LOOKUP_TAIL_K = 7.291     # = K refit on all three sessions
+
+# Streamed sigma per option (floor, window_gain, low_c): "cal1" = the original fit (default),
+# "refit" = fitted by calibration/build_model.py on leave-one-session-out errors of the chosen model.
+SIGMA = {"cal1": (UNC_FLOOR, UNC_WINDOW_GAIN, 0.0),
+         "refit_K": (0.2639, 0.0, 1.1692),
+         "refit_lookup": (0.2016, 0.1252, 0.7771)}
+
+# Still-air gate (run 2 option, --still-gate). After the fan stops, pivot friction can hold the
+# pendulum 1-2 deg off its zero (cal2: +1.7 deg), which K reads as ~1.3 m/s while the tunnel reads ~0.
+# Wind always makes the pendulum flutter (1 s RMS of angle - EMA >= ~0.02 deg at >= 1.5 m/s); still air
+# doesn't (0.004-0.010 deg). Neutral on our data (graded 0.087 vs 0.086): insurance only. Flutter below STILL_FLUTTER_DEG with a small angle -> output STILL_SPEED.
+STILL_FLUTTER_DEG = 0.012  # 0.02 fired 13x in real wind at 1.5-2.5 m/s (low1); 0.012: 2 false alarms in 9.5 min
+STILL_MAX_DEG = 2.0       # catches cal2's after-run stick (+1.7 deg, flutter 0.010)
+STILL_SPEED = 0.3         # m/s, about the tunnel's own fan-off reading (0.0 / 0.28 / 0.69 in our 3 sessions)
+STILL_MIN_SPAN_S = 0.5    # need this much flutter history before the gate may act
+
+
+def lookup_speed(theta_deg, xs=None, vs=None, tail_k=None):
+    """Speed [m/s] from the lookup table for a (filtered) pendulum angle [deg]; None for |angle| >= 90."""
+    th = math.radians(abs(theta_deg))
+    if th >= math.pi / 2:
+        return None
+    xs = LOOKUP_X if xs is None else xs
+    vs = LOOKUP_V if vs is None else vs
+    tail_k = LOOKUP_TAIL_K if tail_k is None else tail_k
+    x = math.sqrt(math.tan(th))
+    if x >= xs[-1]:
+        return vs[-1] + tail_k * (x - xs[-1])
+    for i in range(1, len(xs)):
+        if x <= xs[i]:
+            return vs[i - 1] + (vs[i] - vs[i - 1]) * (x - xs[i - 1]) / (xs[i] - xs[i - 1])
+
+
+class SpeedEstimator:
+    """The live stream's speed, frame by frame - used by collect_data.py AND by the offline checks, so
+    what is validated is exactly what runs on the Pi.
+    Default (model K, no gate) reproduces the 1056ca6 stream: speed = K sqrt(tan|EMA(angle)|),
+    window_sd = sd of the per-frame speeds over the last avg_s."""
+
+    def __init__(self, model="K", k=None, ema_s=0.3, avg_s=1.0, still_gate=False, sigma="cal1", table=None):
+        self.model, self.k, self.ema_s, self.avg_s = model, k, ema_s, avg_s
+        self.still_gate, self.sigma = still_gate, sigma
+        self.table = table or (LOOKUP_X, LOOKUP_V, LOOKUP_TAIL_K)
+        if model == "lookup" and self.table[1] is None:
+            raise ValueError("lookup table not fitted yet (run calibration/build_model.py)")
+        self.sigma_key = "cal1" if sigma == "cal1" else f"{sigma}_{model}"     # refit -> refit_K / refit_lookup
+        if self.sigma_key not in SIGMA:
+            raise ValueError(f"sigma '{self.sigma_key}' not fitted yet (run calibration/build_model.py)")
+        self.reset()
+
+    def reset(self):
+        self.history = []         # (t, angle) over the last avg_s
+        self.ema = None           # [t, filtered angle]
+        self.flutter = []         # (t, (angle - ema)^2) over the last avg_s
+        self.still = False
+
+    def speed_of(self, angle):
+        return wind_speed(angle, self.k) if self.model == "K" else lookup_speed(angle, *self.table)
+
+    def update(self, t, angle):
+        """angle None = no usable angle this frame. Returns (speed, window_sd) or None (nothing yet)."""
+        if angle is not None:
+            self.history.append((t, angle))
+            if self.ema is None:
+                self.ema = [t, angle]
+            elif self.ema_s > 0:      # same update as refit_cv.ema: y += (1 - e^(-dt/tau)) (x - y)
+                self.ema[1] += (1.0 - math.exp(-(t - self.ema[0]) / self.ema_s)) * (angle - self.ema[1])
+                self.ema[0] = t
+            if self.still_gate:
+                self.flutter.append((t, (angle - self.ema[1]) ** 2))
+        while self.history and self.history[0][0] < t - self.avg_s:
+            self.history.pop(0)
+        while self.flutter and self.flutter[0][0] < t - self.avg_s:
+            self.flutter.pop(0)
+        if not self.history:
+            return None
+        speeds = [w for w in (self.speed_of(a) for _, a in self.history) if w is not None]
+        ang_f = (self.ema[1] if (self.ema_s > 0 and self.ema is not None)
+                 else sum(a for _, a in self.history) / len(self.history))
+        v = self.speed_of(ang_f)
+        if v is None:
+            return None
+        if len(speeds) >= 2:      # sample sd (= np.std ddof=1), plain floats: fast on the Pi
+            m = sum(speeds) / len(speeds)
+            wsd = math.sqrt(sum((s - m) ** 2 for s in speeds) / (len(speeds) - 1))
+        else:
+            wsd = 0.0
+        self.still = False
+        if (self.still_gate and len(self.flutter) >= 2
+                and self.flutter[-1][0] - self.flutter[0][0] >= STILL_MIN_SPAN_S
+                and abs(ang_f) < STILL_MAX_DEG
+                and math.sqrt(sum(f for _, f in self.flutter) / len(self.flutter)) < STILL_FLUTTER_DEG):
+            v, self.still = STILL_SPEED, True
+        return v, wsd
+
+    def uncertainty(self, v, window_sd):
+        return speed_uncertainty(v, window_sd, SIGMA[self.sigma_key])
 
 
 def mass_moment():

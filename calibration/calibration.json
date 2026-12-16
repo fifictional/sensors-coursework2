@@ -1,0 +1,132 @@
+{
+  "_about": "Calibration file for the demo (17 Dec 2026). Run 1 = rig.sh (model K, the default). Run 2 = rig2.sh (lookup + refit sigma + still-air gate). Values mirror wind_model.py; the code does not read this file.",
+  "sensor": "Passive pendulum (AprilTag 36h11 id 4 at the pivot, id 3 on the bob, id 5 base) watched by one Pi HQ camera; contactless airspeed from the steady swing angle",
+  "code_commit": "run 1 path = 1056ca6 behaviour (proven identical by replay); run 2 options added in the commit after 1056ca6",
+  "model": {
+    "equation": "v = K * sqrt(tan|theta|)",
+    "physics": "torque balance about the pivot: drag ~ 1/2 rho Cd A v^2 * lever = m g * lever_g * sin(theta)  =>  tan(theta) proportional to v^2",
+    "K_m_per_s": 7.4,
+    "K_source": "cal1 (2026-12-10) white tunnel; exponent 0.5 confirmed (best on both halves of the run)",
+    "K_refits": {
+      "cal2_20261211": "7.31-7.35",
+      "low1_20261216_single_run": 6.79,
+      "cal1+cal2+low1_pooled": 7.29
+    },
+    "physics_model_K_uncalibrated": 18.24,
+    "valid_range_m_per_s": [
+      2,
+      10
+    ]
+  },
+  "angle_measurement": {
+    "theta": "angle of the line from tag 4 centre to tag 3 centre, minus the rest angle",
+    "zero": "fan off; operator presses z once both tags are visible; averages 3.0 s and needs angle sd < 0.1 deg",
+    "pendulum_length_pivot_to_bob_m": 0.065,
+    "natural_frequency_hz": 2.0
+  },
+  "filter": {
+    "type": "exponential moving average of the angle (before the sqrt(tan) model)",
+    "time_constant_s": 0.3,
+    "update": "y += (1 - exp(-dt/tau)) * (theta - y)"
+  },
+  "uncertainty_model": {
+    "equation": "sigma^2 = floor^2 + vdas_quant(v)^2 + (gain * window_sd)^2",
+    "floor_m_per_s": 0.17,
+    "window_gain": 0.75,
+    "window_s": 1.0,
+    "vdas_quant": "1 Pa reference step as m/s: 1 / (1.20 * max(v,1.5) * sqrt(12))",
+    "source": "cal1, Gaussian maximum likelihood (calibration/fit_uncertainty.py)"
+  },
+  "camera": {
+    "resolution_px": [
+      640,
+      480
+    ],
+    "exposure_us": 4000,
+    "analogue_gain": 8.0,
+    "auto_exposure": false,
+    "auto_white_balance": false,
+    "measured_frame_rate_hz": 83.5,
+    "intrinsics_note": "calibration.npz (1280x720, RMS 0.29 px) exists from calibrate_camera.py but is not used by the live angle: the zero cancels roll/distance/shift, and the tag aspect check warns if yaw/pitch exceed 3 %"
+  },
+  "output": {
+    "format": "speed,uncertainty  (ASCII, m/s, 3 decimals, newline)",
+    "rate_hz": 200,
+    "baud": 115200,
+    "port_on_pi": "/dev/ttyUSB0",
+    "upsampling": "zero-order hold: a 200 Hz thread re-sends the newest filtered value (camera ~83.5 fps)"
+  },
+  "validation": {
+    "method": "blocked 5-fold CV (20 s blocks, 2 s buffers, 30 seeds) + leave-one-session-out, scored like the logger (4 Hz VDAS, MSE)",
+    "held_out_graded_mse_K_model_ema_0.3_cal1+cal2": 0.067,
+    "live_low1_20261216": {
+      "mse_2_10": 0.37,
+      "bias": 0.443,
+      "sd": 0.416,
+      "mse_2_4": 0.527
+    },
+    "known_limitation": "pivot friction hysteresis: at 2-3 m/s K is ~8.0 rising vs ~5.6 falling, so low speeds read ~0.5 m/s high after a fall"
+  },
+  "calibration_data": {
+    "cal1_20261210": "data/cal1_20261210/",
+    "cal2_20261211": "data/cal2_20261211/",
+    "low1_20261216": "data/low1_20261216/"
+  },
+  "run2_option": {
+    "launcher": "sh rig2.sh --record --name run2  (= rig.sh --model lookup --sigma refit --still-gate)",
+    "lookup_model": {
+      "x": "sqrt(tan|theta_EMA|)",
+      "knots_x": [
+        0.0,
+        0.3,
+        0.4,
+        0.5,
+        0.6,
+        0.75,
+        0.95,
+        1.2,
+        1.45
+      ],
+      "speed_m_per_s": [
+        0.1245,
+        2.3774,
+        2.3774,
+        3.085,
+        4.4533,
+        5.6336,
+        6.9532,
+        8.6767,
+        10.8087
+      ],
+      "above_last_knot": "v = 10.8087 + 7.291*(x - 1.45)",
+      "why": "absorbs the low-speed bend from pivot friction (flat 0.3-0.4 = friction dead band) that K misses"
+    },
+    "sigma_refit": {
+      "equation": "sigma^2 = floor^2 + vdas_quant(v)^2 + (gain*window_sd)^2 + (low_c/max(v,1.5))^2",
+      "floor,gain,low_c": [
+        0.2016,
+        0.1252,
+        0.7771
+      ],
+      "source": "Gaussian ML on leave-one-session-out errors of the deployed stack (calibration/build_model.py)"
+    },
+    "still_air_gate": {
+      "rule": "1 s RMS of (angle - EMA) < 0.012 deg and |EMA angle| < 2.0 deg -> 0.3 m/s",
+      "why": "after the fan stops, pivot friction holds the pendulum ~1.7 deg off zero (cal2 +1.70, low1 +1.65); still air has no flutter"
+    },
+    "validation_loso_graded_mse": {
+      "K_7.40_run1": 0.158,
+      "lookup_gate_run2": 0.087,
+      "per_session_run2": {
+        "cal1": 0.065,
+        "cal2": 0.045,
+        "low1": 0.159
+      },
+      "per_session_run1": {
+        "cal1": 0.052,
+        "cal2": 0.073,
+        "low1": 0.341
+      }
+    }
+  }
+}

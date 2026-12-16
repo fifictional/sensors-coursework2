@@ -1,0 +1,115 @@
+{
+  "script": "collect_data.py",
+  "started": "2026-12-16T15:09:32.261232+00:00",
+  "host": "raspberrypi",
+  "git": "1056ca6",
+  "ntp_synchronized": "yes",
+  "args": {
+    "name": "low1",
+    "out_dir": "/home/comp0219/sensors-coursework2/runs",
+    "family": "36h11",
+    "top_id": 4,
+    "bottom_id": 3,
+    "tag_size_mm": 30.0,
+    "video": null,
+    "record": true,
+    "record_quality": 95,
+    "record_fps": 60.0,
+    "width": 640,
+    "height": 480,
+    "exposure_us": 4000,
+    "gain": 8.0,
+    "no_lock": false,
+    "ball_colour": "green",
+    "hsv": null,
+    "min_radius": 8,
+    "min_circularity": 0.6,
+    "zero_s": 3.0,
+    "zero_angle": null,
+    "zero_max_sd": 0.1,
+    "base_id": 5,
+    "tube_top_id": null,
+    "base_y": null,
+    "k": null,
+    "vdas_offset": null,
+    "vdas_rho": 1.21,
+    "avg_s": 1.0,
+    "ema_s": 0.3,
+    "protocol": null,
+    "stream_raw": false,
+    "serial": "/dev/ttyUSB0",
+    "serial_baud": 115200,
+    "headless": false,
+    "stream": 8000
+  },
+  "camera_locked": {
+    "AeEnable": false,
+    "AwbEnable": false,
+    "ExposureTime": 3998,
+    "AnalogueGain": 8.0,
+    "ColourGains": [
+      2.3884518146514893,
+      2.1202807426452637
+    ]
+  },
+  "csv": "low1_20261216_150930.csv",
+  "wind_model_K": 18.236,
+  "K_used": 7.4,
+  "vdas_correction": {
+    "off_cal": 4.05,
+    "rho": 1.21,
+    "set": []
+  },
+  "uncertainty_model": {
+    "floor": 0.17,
+    "window_gain": 0.75,
+    "vdas_quant": "1 Pa"
+  },
+  "recording": "low1_20261216_150930.avi",
+  "zero_line_deg": 0.26294946681556636,
+  "base_y_px": null,
+  "zero_frames": 248,
+  "zero_sd_deg": 0.0121,
+  "rect_H": [
+    [
+      146.72,
+      [
+        [
+          0.019304927429412172,
+          -0.0003553822432579349,
+          -4.887805900087465
+        ],
+        [
+          0.0004030471742665079,
+          0.019513004013133477,
+          -3.384437430003858
+        ],
+        [
+          -0.00011739488392474149,
+          -9.781120529482742e-05,
+          1.0
+        ]
+      ]
+    ]
+  ],
+  "zero_aspect": [
+    [
+      146.72,
+      1.0178
+    ]
+  ],
+  "logger_started_t": 186.02,
+  "summary": {
+    "ended": "2026-12-16T15:15:40.874242+00:00",
+    "frames": 30522,
+    "duration_s": 368.38,
+    "fps": 82.9,
+    "max_frame_gap_s": 0.413,
+    "line_seen_pct": 91.4,
+    "ball_seen_pct": 0.0,
+    "serial_lines_sent": 73701,
+    "frames_recorded": 30522,
+    "frames_dropped": 0,
+    "record_error": null
+  }
+}

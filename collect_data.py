@@ -108,7 +108,7 @@ HEADER = [
     "ball_x", "ball_y", "ball_r", "ball_height_px", "ball_height_mm",
     "sent_1", "sent_2", "base_tag_x", "base_tag_y", "base_tag_px",
     "tube_top_x", "tube_top_y", "tube_top_px", "ball_pct", "note", "frame", "lag_ms",
-    "speed_uncorrected", "vdas_off", "top_aspect", "bot_aspect", "rect_angle_deg",
+    "speed_uncorrected", "vdas_off", "top_aspect", "bot_aspect", "rect_angle_deg", "still",
 ]
 POSE_WARN = 0.03            # pendulum-tag aspect (w/h) more than 3 % from 1 -> camera ~14 deg off square-on
 
@@ -303,6 +303,15 @@ def main():
     ap.add_argument("--ema-s", type=float, default=0.3,
                     help="streamed speed = K*sqrt(tan(EMA of the angle)), time constant in s "
                          "(0 = old --avg-s mean; 0.3 s won the blocked CV, see calibration/refit_cv.py)")
+    ap.add_argument("--model", default="K", choices=("K", "lookup"),
+                    help="speed model: K = v = K sqrt(tan theta) (default, tunnel-proven); "
+                         "lookup = wind_model.LOOKUP_* table (calibration/build_model.py)")
+    ap.add_argument("--sigma", default="cal1", choices=("cal1", "refit"),
+                    help="streamed uncertainty: cal1 = original fit (default), refit = wind_model.SIGMA['refit_<model>'] "
+                         "(calibration/build_model.py)")
+    ap.add_argument("--still-gate", action="store_true",
+                    help="output wind_model.STILL_SPEED when the pendulum doesn't flutter and hangs near "
+                         "zero (still air; friction can hold it 1-2 deg off zero after the fan stops)")
     ap.add_argument("--protocol", choices=PROTOCOLS.keys(),
                     help="guided fan profile: tells you what to set and when, labels each step")
     ap.add_argument("--stream-raw", action="store_true",
@@ -313,6 +322,8 @@ def main():
     ap.add_argument("--headless", action="store_true", help="no preview window (SSH)")
     ap.add_argument("--stream", type=int, help="serve the annotated view as MJPEG on this port")
     args = ap.parse_args()
+    est = wind_model.SpeedEstimator(model=args.model, k=args.k, ema_s=args.ema_s, avg_s=args.avg_s,
+                                    still_gate=args.still_gate, sigma=args.sigma)
 
     if args.hsv:
         v = [int(x) for x in args.hsv.split(",")]
@@ -393,8 +404,13 @@ def main():
         "K_used": wind_model.active_k(args.k),
         "vdas_correction": {"off_cal": wind_model.OFF_CAL, "rho": args.vdas_rho,
                             "set": [] if args.vdas_offset is None else [[0.0, args.vdas_offset]]},
-        "uncertainty_model": {"floor": wind_model.UNC_FLOOR, "window_gain": wind_model.UNC_WINDOW_GAIN,
+        "uncertainty_model": {"sigma": est.sigma_key, "params(floor,gain,low_c)": wind_model.SIGMA[est.sigma_key],
                               "vdas_quant": "1 Pa"},
+        "speed_model": {"model": args.model, "ema_s": args.ema_s,
+                        "lookup": ([wind_model.LOOKUP_X, wind_model.LOOKUP_V, wind_model.LOOKUP_TAIL_K]
+                                   if args.model == "lookup" else None),
+                        "still_gate": ([wind_model.STILL_FLUTTER_DEG, wind_model.STILL_MAX_DEG,
+                                        wind_model.STILL_SPEED] if args.still_gate else None)},
     }
     if meta["ntp_synchronized"] not in (None, "yes"):
         print("WARNING: the Pi's clock is not NTP-synchronised - run  sudo timedatectl set-ntp true")
@@ -465,8 +481,6 @@ def main():
                 lines[0] = (f"Type  go  + Enter to start protocol '{args.protocol}' "
                             f"({total // 60:.0f} min {total % 60:.0f} s), then follow its steps.")
             guide("STEP 3 of 3 - RUN", lines)
-    history = []                    # (t, angle) for the streamed speed
-    ema = None                      # [t, angle]: exponentially smoothed angle (--ema-s)
     aspect_view = None              # pendulum tags' w/h (camera pose check), smoothed for the window
     rect_H, zero_rect = None, 0.0   # homography image -> swing plane (top tag's corners at rest) + its rest angle
     vdas_off = args.vdas_offset     # logger's tunnel offset this session (None = no correction)
@@ -577,8 +591,7 @@ def main():
                         base_y = float(frame.shape[0])      # fallback: bottom edge of the image
                         meta["base_y_px"] = base_y
                     zeroing_until, zero_buf = None, {"line": [], "ball": []}
-                    history.clear()
-                    ema = None
+                    est.reset()
                     if not guided_zero:
                         guided_zero = True
                         print(f"zeroed OK (rest angle {zero_line:+.2f} deg, {pose_text(zero_aspect)}). "
@@ -628,26 +641,16 @@ def main():
                 if L2 > 1:
                     ball_pct = 100.0 * float(np.subtract(ball[:2], ref["centre"]) @ ax) / L2
 
-            # -------- streamed speed (pendulum only; K_CALIBRATED unless --k)
-            if angle is not None and zeroing_until is None and not await_z:
-                history.append((t, angle))
-                if ema is None:
-                    ema = [t, angle]
-                elif args.ema_s > 0:     # same update as refit_cv.ema: y += (1 - e^(-dt/tau)) (x - y)
-                    ema[1] += (1.0 - math.exp(-(t - ema[0]) / args.ema_s)) * (angle - ema[1])
-                    ema[0] = t
-            while history and history[0][0] < t - args.avg_s:
-                history.pop(0)
-            if history and not args.stream_raw:
-                speeds = [w for w in (wind_model.wind_speed(a, args.k) for _, a in history) if w is not None]
-                ang_f = ema[1] if (args.ema_s > 0 and ema is not None) else sum(a for _, a in history) / len(history)
-                avg = wind_model.wind_speed(ang_f, args.k)
-                if avg is not None:
-                    wsd = float(np.std(speeds, ddof=1)) if len(speeds) >= 2 else 0.0
-                    speed_unc = avg
-                    if vdas_off is not None:
-                        avg = wind_model.vdas_adjust(avg, vdas_off, rho=args.vdas_rho)
-                    latest[0] = (avg, wind_model.speed_uncertainty(avg, wsd))
+            # -------- streamed speed (pendulum only): wind_model.SpeedEstimator, the same code the
+            # offline checks replay (--model / --sigma / --still-gate; default = K, EMA 0.3 s)
+            use = angle is not None and zeroing_until is None and not await_z
+            res = est.update(t, angle if use else None)
+            if res is not None and not args.stream_raw:
+                avg, wsd = res
+                speed_unc = avg
+                if vdas_off is not None:
+                    avg = wind_model.vdas_adjust(avg, vdas_off, rho=args.vdas_rho)
+                latest[0] = (avg, est.uncertainty(avg, wsd))
             if args.stream_raw:     # calibration: raw angle + ball height (last valid values)
                 old_a, old_h = latest[0]
                 if args.tube_top_id is not None:
@@ -753,7 +756,7 @@ def main():
             row += ["" if frame_idx is None else frame_idx, f(lag_ms, 1)]
             row += [f(speed_unc), "" if vdas_off is None else f"{vdas_off:g}"]
             row += [f(top["aspect"], 4) if top else "", f(bot["aspect"], 4) if bot else ""]
-            row += [f(rect_angle)]
+            row += [f(rect_angle), int(est.still)]
             log.writerow(row)
 
             now = time.monotonic()
@@ -772,7 +775,9 @@ def main():
                    f"fps={fps:.0f}" + (" PRESS z TO ZERO" if await_z else
                                        " ZEROING" if zeroing_until is not None else f" [{note}{step_s}]"))
             def status():
-                ok = f" serial={sent_lines[0]}" if ser else ""
+                ok = (f" model={args.model}/{args.sigma}" + ("+gate" if args.still_gate else "")
+                      + (" STILL" if est.still else ""))
+                ok += f" serial={sent_lines[0]}" if ser else ""
                 if lag_ms is not None:
                     ok += f" lag={lag_ms:.0f}ms"
                 if vdas_off is not None:
